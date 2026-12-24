@@ -265,10 +265,7 @@ async function doLogout(){
   await sbClient.auth.signOut();
   location.reload();
 }
-["btn-logout","btn-logout-top"].forEach(id=>{
-  const b = document.getElementById(id);
-  if(b) b.addEventListener("click", doLogout);
-});
+document.getElementById("btn-logout").addEventListener("click", doLogout);
 
 let REALTIME_WIRED = false;
 function wireRealtimeSync(){
@@ -507,6 +504,7 @@ document.querySelectorAll(".sb-item[data-view]").forEach(el=>{
   el.addEventListener("click",()=>{
     document.querySelectorAll(".sb-item[data-view]").forEach(x=>x.classList.remove("active"));
     el.classList.add("active");
+    document.querySelectorAll(".sb-item[data-view]").forEach(x=> x===el ? x.setAttribute("aria-current","page") : x.removeAttribute("aria-current"));
     STATE.view = el.dataset.view;
     document.getElementById("view-sub").textContent = "";
     document.querySelectorAll(".view").forEach(v=>v.classList.remove("active"));
@@ -520,15 +518,24 @@ document.querySelectorAll(".sb-item[data-view]").forEach(el=>{
 document.querySelectorAll(".sb-item[data-filter-state]").forEach(el=>{
   el.addEventListener("click",()=>{
     STATE.filters.quick = el.dataset.filterState;
+    STATE.filters.mine = false;
     document.querySelector('.sb-item[data-view="table"]').click();
   });
 });
+// Las tarjetas del tablero abren la tabla ya filtrada (respetando la vista Administrador / Personal).
+document.querySelectorAll("[data-kpi]").forEach(el=> el.addEventListener("click",()=> openTableWith(el.dataset.kpi)));
+function openTableWith(quick){
+  STATE.filters = {estado:new Set(),anio:new Set(),prioridad:new Set(),quick, mine:STATE.dashScope==="personal"};
+  STATE.search = "";
+  document.querySelector('.sb-item[data-view="table"]').click();
+}
 document.getElementById("btn-toggle-sidebar").addEventListener("click", toggleSidebar);
 document.getElementById("theme-toggle").addEventListener("click",async ()=>{
   const html=document.documentElement;
   const next = html.getAttribute("data-theme")==="dark"?"light":"dark";
   html.setAttribute("data-theme", next);
   document.getElementById("theme-toggle").querySelector(".dot").textContent = next==="dark"?"☀":"☾";
+  document.getElementById("theme-toggle").setAttribute("aria-checked", String(next==="dark"));
   // El tema es una preferencia de cada navegador: ya no se guarda en la base compartida.
   try{ localStorage.setItem("ocid-theme", next); }catch(e){}
 });
@@ -572,6 +579,15 @@ function getOverdueTerms(p){
 function diasHabilesHasta(fechaStr){
   return businessDaysBetween(new Date(todayStr()+"T00:00:00"), new Date(fechaStr+"T00:00:00"));
 }
+// Texto y tono de un plazo: "Vencido hace 2 días hábiles", "Vence hoy", "Falta 1 día hábil"...
+function plazoInfo(fecha){
+  const n = Math.abs(diasHabilesHasta(fecha)), dias = n===1 ? "1 día hábil" : `${n} días hábiles`;
+  if(fecha < todayStr()) return { kind:"red", txt: n ? `Vencido hace ${dias}` : "Vencido" };
+  if(fecha === todayStr()) return { kind:"red", txt:"Vence hoy" };
+  if(!n) return { kind:"yellow", txt:"Vence en día no hábil" };
+  return { kind: n<=7 ? "yellow" : "", txt: `${n===1?"Falta":"Faltan"} ${dias}` };
+}
+function plazoChip(fecha){ const i = plazoInfo(fecha); return `<span class="badge due-${i.kind||"none"}">${i.txt}</span>`; }
 function getUpcomingTerms(p, days){
   if(p.estado==="Archivado") return [];
   return getAllTerms(p).filter(t=>{
@@ -591,7 +607,10 @@ function renderDashboard(){
   const investigacion = ps.filter(p=>p.estado==="Investigación disciplinaria");
   const indagacion = ps.filter(p=>p.estado==="Indagación previa");
   const vencen7 = ps.filter(p=>getUpcomingTerms(p,7).length>0);
-  document.getElementById("kpi-total").textContent = ps.length;
+  const nVencidos = ps.filter(p=>getOverdueTerms(p).length>0).length;
+  document.getElementById("kpi-vencidos").textContent = nVencidos;
+  document.querySelector('[data-kpi="__vencidos__"]').classList.toggle("bad", nVencidos>0);
+  document.querySelector('[data-kpi="__vencen7__"]').classList.toggle("warn", vencen7.length>0);
   document.getElementById("kpi-activos").textContent = activos.length;
   document.getElementById("kpi-investigacion").textContent = investigacion.length;
   document.getElementById("kpi-indagacion").textContent = indagacion.length;
@@ -601,20 +620,20 @@ function renderDashboard(){
   // alertas
   let alertItems = [];
   ps.forEach(p=>{
-    getOverdueTerms(p).forEach(t=> alertItems.push({p,t,kind:"red"}));
-    getUpcomingTerms(p,7).forEach(t=> alertItems.push({p,t,kind: t.fechaVence===todayStr()?"yellow":"green"}));
+    getOverdueTerms(p).forEach(t=> alertItems.push({p,t}));
+    getUpcomingTerms(p,7).forEach(t=> alertItems.push({p,t}));
   });
   alertItems.sort((a,b)=> a.t.fechaVence.localeCompare(b.t.fechaVence));
   document.getElementById("alert-cnt").textContent = alertItems.length;
   const alertsEl = document.getElementById("alerts-list");
   alertsEl.innerHTML = alertItems.length? alertItems.slice(0,10).map(a=>`
-    <div class="alert-row" data-open="${a.p.id}">
-      <span class="dot-ind ${a.kind}"></span>
+    <div class="alert-row due" data-open="${a.p.id}">
       <div class="txt">
         <div class="radicado">${esc(a.p.radicado||"(sin radicado)")} — ${esc(a.t.nombre)}</div>
-        <div class="meta">${esc(a.p.investigado||"")} · vence ${fmtDate(a.t.fechaVence)}</div>
+        <div class="meta">${esc(a.p.investigado||"")} · ${fmtDate(a.t.fechaVence)}</div>
       </div>
-    </div>`).join("") : `<div class="empty-hint">No hay alertas de términos por ahora.</div>`;
+      ${plazoChip(a.t.fechaVence)}
+    </div>`).join("") + (alertItems.length>10?`<div class="empty-hint">Se muestran las 10 más urgentes de ${alertItems.length}. Usa las tarjetas de arriba para ver todas.</div>`:"") : `<div class="empty-hint">No hay alertas de términos por ahora.</div>`;
   alertsEl.querySelectorAll("[data-open]").forEach(el=> el.addEventListener("click",()=>openProcessModal(Number(el.dataset.open))));
 
   // distribución de procesos (pizza: archivados, investigación, indagación)
@@ -628,7 +647,7 @@ function renderDashboard(){
     const top = all.slice(0,5);
     el.innerHTML = top.length? top.map(h=>{
       const p = ps.find(x=>x.id===h.processId);
-      return `<div class="alert-row" data-open="${h.processId}"><span class="dot-ind green"></span><div class="txt"><div class="radicado">${esc(p?p.radicado:"Proceso")}</div><div class="meta">${esc(h.cambio)} · ${new Date(h.fecha).toLocaleString("es-CO")}</div></div></div>`;
+      return `<div class="alert-row" data-open="${h.processId}"><div class="txt"><div class="radicado">${esc(p?p.radicado:"Proceso")}</div><div class="meta">${esc(h.cambio)} · ${new Date(h.fecha).toLocaleString("es-CO")}</div></div></div>`;
     }).join("") : `<div class="empty-hint">Aún no hay actividad registrada.</div>`;
     el.querySelectorAll("[data-open]").forEach(x=>x.addEventListener("click",()=>openProcessModal(Number(x.dataset.open))));
   });
@@ -641,8 +660,8 @@ function renderDashboard(){
   const recEl = document.getElementById("recent-processes");
   recEl.innerHTML = rec.length? rec.map(p=>`
     <div class="alert-row" data-open="${p.id}">
-      ${estadoBadge(p)}
       <div class="txt"><div class="radicado">${esc(p.radicado||"(sin radicado)")}</div><div class="meta">${esc(p.investigado||"")}</div></div>
+      ${estadoBadge(p)}
     </div>`).join("") : `<div class="empty-hint">Crea tu primer proceso para verlo aquí.</div>`;
   recEl.querySelectorAll("[data-open]").forEach(el=> el.addEventListener("click",()=>openProcessModal(Number(el.dataset.open))));
 }
@@ -655,7 +674,7 @@ function renderDistribucionPie(nArchivados, nInvestigacion, nIndagacion, total, 
   const segments = [
     {label:"Archivados", value:nArchivados, color:"var(--text-muted)"},
     {label:"Investigación", value:nInvestigacion, color:"var(--accent)"},
-    {label:"Indagación", value:nIndagacion, color:"var(--warning)"},
+    {label:"Indagación", value:nIndagacion, color:"var(--info)"},
     {label:"Pliego de cargos", value:nPliego, color:"var(--brand-purple)"},
   ];
   if(otros>0) segments.push({label:"Otros estados", value:otros, color:"var(--border)"});
@@ -681,7 +700,7 @@ function renderDistribucionPie(nArchivados, nInvestigacion, nIndagacion, total, 
       paths += `<path d="M${CX},${CY} L${x1.toFixed(2)},${y1.toFixed(2)} A${R},${R} 0 ${large} 1 ${x2.toFixed(2)},${y2.toFixed(2)} Z" fill="${resolvedColors[i]}"></path>`;
     }
   });
-  const svg = `<svg viewBox="0 0 172 172" width="190" height="190">${paths}<circle cx="${CX}" cy="${CY}" r="44" fill="var(--surface)"></circle></svg>`;
+  const svg = `<svg viewBox="0 0 172 172" width="172" height="172" aria-hidden="true">${paths}<circle cx="${CX}" cy="${CY}" r="50" fill="var(--surface)"></circle><text x="${CX}" y="${CY+4}" text-anchor="middle" class="pie-n">${total}</text><text x="${CX}" y="${CY+20}" text-anchor="middle" class="pie-l">procesos</text></svg>`;
   const legend = segments.filter(s=>s.value>0).map(s=>`
     <div class="li"><span class="sw" style="background:${s.color};"></span><span class="lbl2">${esc(s.label)}</span><span class="num">${s.value}</span></div>`).join("");
   el.innerHTML = `<div class="pie-wrap"><div>${svg}</div><div class="pie-legend">${legend}</div></div>`;
@@ -694,7 +713,7 @@ async function renderMiniCalendar(){
   const now = new Date(); const y=now.getFullYear(), m=now.getMonth();
   const first = new Date(y,m,1); const startWd = first.getDay();
   const daysInMonth = new Date(y,m+1,0).getDate();
-  let html = `<div class="cal-grid" style="font-size:11px;">`;
+  let html = `<div class="cal-grid mini">`;
   ["D","L","M","X","J","V","S"].forEach(d=> html+=`<div class="cal-dow">${d}</div>`);
   for(let i=0;i<startWd;i++) html+=`<div class="cal-cell other"></div>`;
   const termsByDay = {};
@@ -705,10 +724,11 @@ async function renderMiniCalendar(){
     const key = ymd(new Date(y,m,d));
     const isToday = key===todayStr();
     let dots="";
-    if(termsByDay[key]) dots += `<div style="display:flex;gap:2px;justify-content:center;margin-top:3px;"><span class="dot-ind ${key<todayStr()?'red':'yellow'}"></span></div>`;
+    if(termsByDay[key]) dots += `<div style="display:flex;gap:2px;justify-content:center;margin-top:3px;"><span class="dot-ind ${key<=todayStr()?'red':'yellow'}"></span></div>`;
     if(actsByDay[key]) dots += `<div style="display:flex;gap:2px;justify-content:center;margin-top:1px;"><span class="dot-ind green"></span></div>`;
     html += `<div class="cal-cell ${isToday?'today':''}"><div class="dnum">${d}</div>${dots}</div>`;
   }
+  for(let i=(startWd+daysInMonth)%7; i>0 && i<7; i++) html+=`<div class="cal-cell other"></div>`;
   html += `</div>`;
   document.getElementById("mini-calendar").innerHTML = html;
 }
@@ -800,12 +820,12 @@ async function renderKanban(){
 function prioBadge(pr){
   if(!pr) return "";
   const cls = pr==="Alta"?"priority-alta":pr==="Media"?"priority-media":"priority-baja";
-  const ic = pr==="Alta"?"🔴":pr==="Media"?"🟡":"🟢";
-  return `<span class="badge ${cls}">${ic} ${esc(pr)}</span>`;
+  return `<span class="badge ${cls}"><i class="pdot"></i>${esc(pr)}</span>`;
 }
 function estadoBadge(p){
   const label = p.motivoArchivo ? `${p.estado} · ${p.motivoArchivo}` : (p.estado||"");
-  return `<span class="badge state">${esc(label)}</span>`;
+  const cls = {"Indagación previa":"st-ind","Investigación disciplinaria":"st-inv","Pliego de cargos":"st-pliego","Archivado":"st-arch"}[p.estado] || "tag";
+  return `<span class="badge ${cls}">${esc(label)}</span>`;
 }
 
 /* ============================================================
@@ -818,11 +838,12 @@ const TABLE_COLS = [
   {key:"fechaApertura",lbl:"Apertura"},{key:"fechaVencimiento",lbl:"Vencimiento"},
 ];
 function filteredProcesses(){
-  let arr = [...STATE.processes];
   const f = STATE.filters;
+  let arr = [...(f.mine ? scopedProcesses() : STATE.processes)];
   if(f.quick==="__active__") arr = arr.filter(p=>p.estado!=="Archivado");
   else if(f.quick==="__vencidos__") arr = arr.filter(p=>getOverdueTerms(p).length>0);
-  else if(f.quick==="Archivado") arr = arr.filter(p=>p.estado==="Archivado");
+  else if(f.quick==="__vencen7__") arr = arr.filter(p=>getUpcomingTerms(p,7).length>0);
+  else if(f.quick) arr = arr.filter(p=>p.estado===f.quick);
   if(f.estado.size) arr = arr.filter(p=>f.estado.has(p.estado));
   if(f.prioridad.size) arr = arr.filter(p=>f.prioridad.has(p.prioridad));
   if(f.anio.size) arr = arr.filter(p=> p.fechaApertura && f.anio.has(String(new Date(p.fechaApertura+"T00:00:00").getFullYear())));
@@ -831,7 +852,8 @@ function filteredProcesses(){
     arr = arr.filter(p=> [p.radicado,p.investigado,p.quejoso,p.resumen,p.observaciones].some(v=> (v||"").toLowerCase().includes(q)));
   }
   const {col,dir} = STATE.sort;
-  arr.sort((a,b)=> (String(a[col]||"")).localeCompare(String(b[col]||""))*dir);
+  const val = p=> col==="prioridad" ? ({Alta:"1",Media:"2",Baja:"3"}[p.prioridad]||"") : String(p[col]||"");
+  arr.sort((a,b)=>{ const x=val(a), y=val(b); if(!x||!y) return x?-1:y?1:0; return x.localeCompare(y)*dir; }); // los vacíos, siempre al final
   return arr;
 }
 function uniqVals(key){ return [...new Set(STATE.processes.map(p=>p[key]).filter(Boolean))].sort(); }
@@ -859,23 +881,35 @@ function renderTable(){
   const openIdx = [...tb.querySelectorAll(".dd")].findIndex(d=>d.classList.contains("open"));
   tb.innerHTML = "";
   const searchWrap = document.createElement("input");
-  searchWrap.type="text"; searchWrap.id="table-search"; searchWrap.placeholder="Filtrar en esta vista..."; searchWrap.style.maxWidth="220px";
+  searchWrap.type="text"; searchWrap.id="table-search"; searchWrap.placeholder="Filtrar en esta vista..."; searchWrap.setAttribute("aria-label","Filtrar en esta vista"); searchWrap.style.maxWidth="220px";
   searchWrap.value = STATE.search;
   searchWrap.addEventListener("input",(e)=>{ STATE.search=e.target.value; renderTable(); });
   tb.appendChild(searchWrap);
   tb.appendChild(makeFilterChip("Estado","estado",ESTADOS));
   tb.appendChild(makeFilterChip("Año","anio",uniqYears()));
   tb.appendChild(makeFilterChip("Prioridad","prioridad",["Alta","Media","Baja"]));
+  const f = STATE.filters;
+  if(f.quick || f.mine){ // el filtro rápido no se veía en ninguna parte y la tabla parecía incompleta
+    const names = {__active__:"Activos",__vencidos__:"Vencidos",__vencen7__:"Vencen en 7 días hábiles"};
+    const chip = document.createElement("button"); chip.className="quick-chip"; chip.title="Quitar este filtro";
+    chip.textContent = [f.quick && (names[f.quick]||f.quick), f.mine && "Mis procesos"].filter(Boolean).join(" · ")+" ✕";
+    chip.addEventListener("click",()=>{ f.quick=null; f.mine=false; renderTable(); });
+    tb.appendChild(chip);
+  }
+  const sortSel = document.createElement("select"); sortSel.className="only-mobile"; sortSel.setAttribute("aria-label","Ordenar por");
+  sortSel.innerHTML = TABLE_COLS.map(c=>`<option value="${c.key}" ${STATE.sort.col===c.key?"selected":""}>Ordenar: ${c.lbl}</option>`).join("");
+  sortSel.addEventListener("change",()=>{ STATE.sort={col:sortSel.value,dir:1}; renderTable(); });
+  tb.appendChild(sortSel);
   const grow = document.createElement("div"); grow.className="flexgrow"; tb.appendChild(grow);
-  const colsBtn = document.createElement("div"); colsBtn.className="chip-select";
+  const colsBtn = document.createElement("div"); colsBtn.className="chip-select cols-chip";
   colsBtn.innerHTML = `<button>Columnas ▾</button><div class="dd">${TABLE_COLS.map(c=>`<label class="dd-item"><input type="checkbox" data-col="${c.key}" ${STATE.visibleCols[c.key]?"checked":""}> ${c.lbl}</label>`).join("")}</div>`;
   colsBtn.querySelector("button").addEventListener("click",(e)=>{e.stopPropagation(); colsBtn.querySelector(".dd").classList.toggle("open");});
   colsBtn.querySelectorAll("input").forEach(inp=> inp.addEventListener("change",()=>{ STATE.visibleCols[inp.dataset.col]=inp.checked; renderTable(); }));
   tb.appendChild(colsBtn);
   const clearBtn = document.createElement("button"); clearBtn.className="btn sm"; clearBtn.textContent="Limpiar filtros";
   clearBtn.addEventListener("click",()=>{ STATE.filters={estado:new Set(),anio:new Set(),prioridad:new Set(),quick:null}; STATE.search=""; renderTable(); });
-  tb.appendChild(clearBtn);
-  const exportBtn = document.createElement("button"); exportBtn.className="btn sm primary"; exportBtn.textContent="Exportar Excel (CSV)";
+  if(f.quick||f.mine||f.estado.size||f.anio.size||f.prioridad.size||STATE.search) tb.appendChild(clearBtn);
+  const exportBtn = document.createElement("button"); exportBtn.className="btn sm"; exportBtn.textContent="Exportar Excel (CSV)";
   exportBtn.addEventListener("click", exportTableCSV);
   tb.appendChild(exportBtn);
   if(caret){ searchWrap.focus(); searchWrap.setSelectionRange(caret[0], caret[1]); }
@@ -883,11 +917,13 @@ function renderTable(){
 
   const cols = TABLE_COLS.filter(c=>STATE.visibleCols[c.key]);
   const head = document.getElementById("table-head");
-  head.innerHTML = cols.map(c=>`<th data-col="${c.key}">${c.lbl}${STATE.sort.col===c.key?(STATE.sort.dir===1?" ↑":" ↓"):""}</th>`).join("");
+  head.innerHTML = cols.map(c=>`<th data-col="${c.key}" aria-sort="${STATE.sort.col===c.key?(STATE.sort.dir===1?"ascending":"descending"):"none"}">${c.lbl}${STATE.sort.col===c.key?(STATE.sort.dir===1?" ↑":" ↓"):""}</th>`).join("");
   head.querySelectorAll("th").forEach(th=> th.addEventListener("click",()=>{
     const k = th.dataset.col;
     if(STATE.sort.col===k) STATE.sort.dir*=-1; else STATE.sort={col:k,dir:1};
     renderTable();
+    enhance(head);
+    head.querySelector(`th[data-col="${k}"]`)?.focus({preventScroll:true});
   }));
   const rows = filteredProcesses();
   const body = document.getElementById("table-body");
@@ -895,16 +931,13 @@ function renderTable(){
     let v = p[c.key];
     if(c.key==="fechaApertura") v = fmtDate(v);
     else if(c.key==="fechaVencimiento"){
-      const overdue = v && v<todayStr() && p.estado!=="Archivado";
-      const soon = v && !overdue && p.estado!=="Archivado" && diasHabilesHasta(v)<=7;
-      const color = overdue?"var(--danger)":soon?"var(--warning)":"inherit";
-      const weight = (overdue||soon)?"700":"inherit";
-      v = `<span style="color:${color};font-weight:${weight};">${fmtDate(v)}${overdue?" ⚠️":soon?" ⏳":""}</span>`;
+      const urgente = v && p.estado!=="Archivado" && plazoInfo(v).kind;
+      v = `<span class="due-cell">${fmtDate(v)}${urgente?plazoChip(v):""}</span>`;
     }
     else if(c.key==="estado") v = estadoBadge(p);
     else if(c.key==="prioridad") v = prioBadge(v);
     else v = esc(v||"");
-    return `<td>${v}</td>`;
+    return `<td data-k="${c.key}">${v}</td>`;
   }).join("")}</tr>`).join("") || `<tr><td colspan="${cols.length}" style="text-align:center;color:var(--text-muted);padding:30px;">Sin resultados. Crea un proceso o ajusta los filtros.</td></tr>`;
   body.querySelectorAll("tr[data-id]").forEach(tr=> tr.addEventListener("click",()=> openProcessModal(Number(tr.dataset.id))));
   document.getElementById("view-sub").textContent = rows.length + " proceso(s)";
@@ -940,7 +973,7 @@ async function renderCalendar(){
   const acts = await DB.all("actuaciones");
   const evByDay = {};
   acts.forEach(a=>{ if(!a.fecha) return; const lbl=(a.hora?a.hora+" · ":"")+(a.titulo||a.descripcion||"Actuación"); (evByDay[a.fecha]=evByDay[a.fecha]||[]).push({type:"act",label:lbl, pid:a.processId}); });
-  STATE.processes.forEach(p=> getAllTerms(p).forEach(t=>{ if(!t.cumplido && t.fechaVence){ (evByDay[t.fechaVence]=evByDay[t.fechaVence]||[]).push({type:"due",label:`${t.nombre} — ${p.radicado||"sin radicado"}`, pid:p.id}); } }));
+  STATE.processes.forEach(p=> getAllTerms(p).forEach(t=>{ if(!t.cumplido && t.fechaVence){ (evByDay[t.fechaVence]=evByDay[t.fechaVence]||[]).push({type:t.fechaVence<=todayStr()?"due":"soon",label:`${t.nombre} — ${p.radicado||"sin radicado"}`, pid:p.id}); } }));
   const first = new Date(y,m,1); const startWd = first.getDay(); const daysInMonth = new Date(y,m+1,0).getDate();
   const prevDays = new Date(y,m,0).getDate();
   let html = "";
@@ -955,7 +988,13 @@ async function renderCalendar(){
   const total = startWd+daysInMonth; const rem = (7-(total%7))%7;
   for(let i=1;i<=rem;i++) html += `<div class="cal-cell other"><div class="dnum">${i}</div></div>`;
   const grid = document.getElementById("cal-grid"); grid.innerHTML = html;
-  grid.querySelectorAll("[data-pid]").forEach(el=> el.addEventListener("click",(e)=>{ e.stopPropagation(); openProcessModal(Number(el.dataset.pid)); }));
+  // En el celular las celdas solo muestran marcas; el detalle va en esta lista.
+  const mes = ymd(first).slice(0,7);
+  const agenda = document.getElementById("cal-agenda");
+  agenda.innerHTML = Object.keys(evByDay).filter(k=>k.startsWith(mes)).sort().map(k=> evByDay[k].map(e=>`
+    <div class="alert-row" data-pid="${e.pid}"><span class="ag-day">${Number(k.slice(8))}</span><div class="txt"><div class="cal-evt ${e.type}">${esc(e.label)}</div></div></div>`).join("")).join("")
+    || `<div class="empty-hint">No hay eventos este mes.</div>`;
+  document.getElementById("view-calendar").querySelectorAll("[data-pid]").forEach(el=> el.addEventListener("click",(e)=>{ e.stopPropagation(); openProcessModal(Number(el.dataset.pid)); }));
 }
 
 function openCalendarEventForm(){
@@ -1009,7 +1048,7 @@ async function renderStats(){
     if(p.fechaApertura){ const y=new Date(p.fechaApertura+"T00:00:00").getFullYear(); byAnio[y]=(byAnio[y]||0)+1; }
     byPrioridad[p.prioridad||"Sin prioridad"]=(byPrioridad[p.prioridad||"Sin prioridad"]||0)+1;
     if(getOverdueTerms(p).length) vencidos++;
-    else if(getUpcomingTerms(p,7).length) proximos++;
+    if(getUpcomingTerms(p,7).length) proximos++; // un proceso vencido también puede tener otro término próximo
   });
   renderBarGroup("stat-estado", byEstado);
   renderBarGroup("stat-anio", byAnio);
@@ -1035,7 +1074,7 @@ async function renderStats(){
     {lbl:"Total procesos", val:ps.length},
     {lbl:"Activos", val:ps.length-archivados.length},
     {lbl:"Vencidos ahora", val:vencidos},
-    {lbl:"Vencen en 7 días", val:proximos},
+    {lbl:"Vencen en 7 días hábiles", val:proximos},
     {lbl:"Archivados", val:archivados.length},
   ];
   document.getElementById("stat-kpi-row").innerHTML = kpis.map(k=>`<div class="card kpi"><div class="lbl">${esc(k.lbl)}</div><div class="val">${k.val}</div></div>`).join("");
@@ -1043,7 +1082,7 @@ async function renderStats(){
   document.getElementById("stat-resumen").innerHTML = `
     Total histórico: <b>${ps.length}</b> procesos.<br>
     Activos: <b>${ps.length-archivados.length}</b> · Archivados: <b>${archivados.length}</b>.<br>
-    Con términos vencidos ahora mismo: <b>${vencidos}</b> · Por vencer en 7 días: <b>${proximos}</b>.<br>
+    Con términos vencidos ahora mismo: <b>${vencidos}</b> · Por vencer en 7 días hábiles: <b>${proximos}</b>.<br>
     Tiempo promedio estimado hasta archivo: <b>${avgDays}</b>.`;
 
   // Carga de trabajo por usuario (solo admin, porque solo el admin puede ver
@@ -1102,7 +1141,13 @@ function renderPaletteResults(q){
    ============================================================ */
 const modalOverlay = document.getElementById("modal-overlay");
 const modalEl = document.getElementById("process-modal");
-function closeModal(){ modalOverlay.classList.remove("open"); modalEl.innerHTML=""; STATE.currentProcessId=null; }
+let modalReturnFocus = null;
+function closeModal(){
+  const wasOpen = modalOverlay.classList.contains("open");
+  modalOverlay.classList.remove("open"); modalEl.innerHTML=""; STATE.currentProcessId=null;
+  if(wasOpen && modalReturnFocus && modalReturnFocus.isConnected) modalReturnFocus.focus({preventScroll:true});
+  modalReturnFocus = null;
+}
 modalOverlay.addEventListener("click",(e)=>{ if(e.target===modalOverlay) closeModal(); });
 document.getElementById("btn-new-process").addEventListener("click", ()=> openProcessModal(null));
 
@@ -1119,8 +1164,10 @@ async function openProcessModal(id){
   STATE.resumenEditMode = false;
   const p = id ? STATE.processes.find(x=>x.id===id) : emptyProcess();
   if(!p){ STATE.currentProcessId = null; toast("Ese proceso ya no existe o no tienes acceso","err"); return; }
+  if(!modalOverlay.classList.contains("open")) modalReturnFocus = document.activeElement;
   await renderProcessModal(p, id);
   modalOverlay.classList.add("open");
+  modalEl.focus({preventScroll:true});
 }
 
 async function renderProcessModal(p, id){
@@ -1136,7 +1183,7 @@ async function renderProcessModal(p, id){
       ${!isNew?`<button class="btn sm ghost" id="btn-edit-process" title="Editar este proceso">✎ Editar</button>`:""}
       ${!isNew?`<button class="btn sm ghost" id="btn-share-process" title="Compartir con clave">🔗 Compartir</button>`:""}
       ${(!isNew && isAdmin)?`<button class="btn sm danger" id="btn-delete-process">Eliminar</button>`:""}
-      <button class="btn sm ghost close-x" id="btn-close-modal">✕</button>
+      <button class="btn sm ghost close-x" id="btn-close-modal" aria-label="Cerrar">✕</button>
     </div>
     ${!isNew?`<div class="tabs" id="modal-tabs">
       <div class="tab active" data-tab="resumen">Resumen</div>
@@ -1158,11 +1205,13 @@ async function renderProcessModal(p, id){
       STATE.resumenEditMode = true;
       modalEl.querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));
       modalEl.querySelector('.tab[data-tab="resumen"]').classList.add("active");
+      markSelectedTab();
       renderTabBody(p, id);
     });
     document.getElementById("btn-share-process").addEventListener("click", ()=> openShareDialog(id));
     modalEl.querySelectorAll(".tab").forEach(t=> t.addEventListener("click",()=>{
       modalEl.querySelectorAll(".tab").forEach(x=>x.classList.remove("active")); t.classList.add("active");
+      markSelectedTab();
       STATE.currentTab = t.dataset.tab; renderTabBody(p, id);
     }));
   }
@@ -1220,12 +1269,12 @@ function timelineHTML(p){
     const pct = Math.max(0, Math.min(100, ((Date.now()-t0)/Math.max(1,t1-t0))*100));
     const cerrado = p.estado==="Archivado";
     const vencido = !cerrado && p.fechaVencimiento < todayStr();
-    const hab = (!cerrado && !vencido) ? diasHabilesHasta(p.fechaVencimiento) : null;
-    const tono = cerrado?"ok":vencido?"bad":(hab<=7?"warn":"ok");
-    const txt = cerrado ? "Proceso archivado" : vencido ? `Vencido hace ${Math.abs(diasHabilesHasta(p.fechaVencimiento))} días hábiles` : `Faltan ${hab} días hábiles`;
+    const info = plazoInfo(p.fechaVencimiento);
+    const tono = cerrado?"ok":vencido?"bad":(info.kind?"warn":"ok");
+    const txt = cerrado ? "Proceso archivado" : info.txt;
     plazo = `<div class="tlv-plazo ${tono}">
       <div class="tlv-plazo-head"><span>Plazo del proceso</span><b>${txt}</b></div>
-      <div class="tlv-bar"><div class="tlv-fill" style="width:${cerrado?100:pct}%"></div>${cerrado?"":`<div class="tlv-today" style="left:${pct}%"><span>Hoy</span></div>`}</div>
+      <div class="tlv-bar"><div class="tlv-fill" style="width:${cerrado?100:pct}%"></div>${cerrado?"":`<div class="tlv-today" style="left:${pct}%"><span style="transform:translateX(-${pct}%)">Hoy</span></div>`}</div>
       <div class="tlv-plazo-ends"><span>${esc(fmtDate(p.fechaApertura))}</span><span>${esc(fmtDate(p.fechaVencimiento))}</span></div>
     </div>`;
   }
@@ -1528,7 +1577,7 @@ function openActuacionForm(id){
 function smallModal(title, bodyHTML, opts = {}){
   const ov = document.createElement("div"); ov.className="small-modal-overlay open";
   ov.style.cssText="position:fixed;inset:0;background:rgba(10,12,16,.5);display:flex;align-items:center;justify-content:center;z-index:250;padding:24px;";
-  ov.innerHTML = `<div class="modal small"><div class="modal-head"><h2>${esc(title)}</h2><button class="btn sm ghost close-x" id="sm-close">✕</button></div><div class="modal-body">${bodyHTML}</div></div>`;
+  ov.innerHTML = `<div class="modal small" role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="modal-head"><h2>${esc(title)}</h2><button class="btn sm ghost close-x" id="sm-close" aria-label="Cerrar">✕</button></div><div class="modal-body">${bodyHTML}</div></div>`;
   document.body.appendChild(ov);
   if(opts.locked){
     ov.dataset.locked = "1";
@@ -2297,12 +2346,53 @@ document.getElementById("btn-export-exec").addEventListener("click", ()=>{
 /* ============================================================
    16. INIT
    ============================================================ */
+/* ============================================================
+   ACCESIBILIDAD: teclado y lectores de pantalla
+   La interfaz se dibuja con innerHTML, así que cada elemento nuevo que responde
+   al clic se completa aquí en un solo lugar.
+   ============================================================ */
+const CLICKABLE = ".sb-item,.sb-search,.alert-row[data-open],.alert-row[data-pid],.kcard,.tab,.cal-evt[data-pid],.pal-item,.gtask-group-head,#data-table th,#data-table tbody tr[data-id]";
+function markSelectedTab(){ document.querySelectorAll("#modal-tabs .tab").forEach(t=> t.setAttribute("aria-selected", String(t.classList.contains("active")))); }
+let labelSeq = 0;
+function enhance(root){
+  root.querySelectorAll(CLICKABLE).forEach(el=>{
+    if(el.hasAttribute("tabindex")) return;
+    el.tabIndex = 0;
+    if(!/^(TR|TH)$/.test(el.tagName)) el.setAttribute("role", el.classList.contains("tab") ? "tab" : "button");
+  });
+  root.querySelectorAll("label.field-label:not([for])").forEach(l=>{
+    const f = l.parentElement.querySelector("input,select,textarea");
+    if(!f || l.contains(f)) return;
+    if(!f.id) f.id = "campo-"+(++labelSeq);
+    l.htmlFor = f.id;
+  });
+  const tabs = document.getElementById("modal-tabs");
+  if(tabs && !tabs.hasAttribute("role")){ tabs.setAttribute("role","tablist"); markSelectedTab(); }
+}
+enhance(document);
+new MutationObserver(ms=>{ new Set(ms.filter(m=>m.addedNodes.length).map(m=>m.target)).forEach(enhance); }).observe(document.body,{childList:true,subtree:true});
+
+function topOverlay(){
+  const open = [...document.querySelectorAll("#modal-overlay.open,#global-tasks-overlay.open,#doc-viewer-overlay.open,.small-modal-overlay,#palette-overlay.open,#login-overlay.open")];
+  return open.sort((a,b)=> (Number(getComputedStyle(a).zIndex)||0)-(Number(getComputedStyle(b).zIndex)||0)).pop();
+}
+document.addEventListener("keydown",(e)=>{
+  if((e.key==="Enter"||e.key===" ") && e.target.matches && e.target.matches(CLICKABLE+",#theme-toggle")){ e.preventDefault(); e.target.click(); return; }
+  if(e.key!=="Tab") return;
+  const ov = topOverlay(); if(!ov) return; // con una ventana abierta, Tab no se sale de ella
+  const f = [...ov.querySelectorAll('a[href],button,input,select,textarea,[tabindex="0"]')].filter(x=>!x.disabled && x.offsetParent!==null);
+  if(!f.length) return;
+  const i = f.indexOf(document.activeElement);
+  if(!ov.contains(document.activeElement) || (e.shiftKey && i<=0) || (!e.shiftKey && i===f.length-1)){ e.preventDefault(); f[e.shiftKey?f.length-1:0].focus(); }
+});
+
 async function init(){
   // Tema guardado en este navegador (se aplica antes de pedir nada a la base de datos)
   try{
     if(localStorage.getItem("ocid-theme")==="dark"){
       document.documentElement.setAttribute("data-theme","dark");
       document.getElementById("theme-toggle").querySelector(".dot").textContent="☀";
+      document.getElementById("theme-toggle").setAttribute("aria-checked","true");
     }
   }catch(e){}
   const { data: { session } } = await sbClient.auth.getSession();
