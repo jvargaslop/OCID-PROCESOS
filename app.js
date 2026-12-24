@@ -393,25 +393,32 @@ const TERM_PLANTILLAS = [
 ];
 
 let STATE = {
-  view:"dashboard",
+  view:"hoy",
+  modo:"etapas",               // cómo se ven los procesos: etapas | lista | responsables
+  acts:[], tareas:[],
+  asignados:new Set(),         // procesos con al menos un responsable
+  verLuego:false,
   processes:[],
-  filters:{ estado:new Set(), anio:new Set(), prioridad:new Set(), quick:null },
+  filters:{ estado:new Set(), anio:new Set(), prioridad:new Set(), quick:"__active__" },
   search:"",
   sort:{col:"radicado", dir:1},
   visibleCols:{radicado:1,investigado:1,estado:1,prioridad:1,fechaApertura:1,fechaVencimiento:1},
   calDate:new Date(),
   currentProcessId:null,
-  currentTab:"resumen",
-  resumenEditMode:false,
   dashScope:"admin",          // "admin" (todos los procesos) | "personal" (solo los asignados a mí)
   myAssignedIds:new Set(),    // ids de procesos asignados al usuario logueado
   me:null, // {id, email, role} del usuario logueado, se llena en loadMyProfile()
 };
 
-function toast(msg, kind){
+function toast(msg, kind, action){
   const el=document.createElement("div"); el.className="toast"+(kind?(" "+kind):"");
-  el.textContent=msg; document.getElementById("toast-wrap").appendChild(el);
-  setTimeout(()=>el.remove(),3400);
+  el.textContent=msg;
+  if(action){
+    const b=document.createElement("button"); b.textContent=action.label;
+    b.addEventListener("click",()=>{ el.remove(); action.fn(); }); el.appendChild(b);
+  }
+  document.getElementById("toast-wrap").appendChild(el);
+  setTimeout(()=>el.remove(), action?8000:4000);
 }
 function esc(s){ return (s==null?"":String(s)).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function fmtDate(s){ if(!s) return "—"; const d=new Date(s+"T00:00:00"); if(isNaN(d)) return s; return d.toLocaleDateString("es-CO",{day:"2-digit",month:"short",year:"numeric"}); }
@@ -432,16 +439,18 @@ async function logHistorial(processId, cambio){
 async function loadMyAssignments(){
   STATE.myAssignedIds = new Set();
   if(!STATE.me || !STATE.me.id) return;
-  const { data, error } = await sbClient.from("process_assignments").select("process_id").eq("user_id", STATE.me.id);
-  if(!error && data) data.forEach(a=> STATE.myAssignedIds.add(a.process_id));
+  // Un usuario normal solo recibe sus propias asignaciones; el administrador, las de todos.
+  const { data, error } = await sbClient.from("process_assignments").select("process_id,user_id").limit(10000);
+  if(error || !data) return;
+  STATE.asignados = new Set(data.map(a=>a.process_id));
+  data.forEach(a=>{ if(a.user_id===STATE.me.id) STATE.myAssignedIds.add(a.process_id); });
 }
 async function reloadProcesses(){
-  STATE.processes = await DB.all("processes");
-  await loadMyAssignments();
-  renderSidebarCounts();
+  const [ps, acts, tareas] = await Promise.all([DB.all("processes"), DB.all("actuaciones"), DB.all("tareas"), loadMyAssignments()]);
+  STATE.processes = ps; STATE.acts = acts; STATE.tareas = tareas;
 }
 
-// Procesos que muestra el Dashboard según el alcance elegido.
+// Procesos que se muestran según el alcance elegido (Todo el equipo / Mis procesos).
 // Un usuario normal ya solo recibe sus procesos asignados (por RLS), así que
 // el filtro "personal" solo cambia algo para el administrador.
 function scopedProcesses(){
@@ -452,111 +461,91 @@ function scopedProcesses(){
 function updateScopeToggleUI(){
   const isAdmin = STATE.me && STATE.me.role === "admin";
   const wrap = document.getElementById("dash-scope-toggle");
-  if(!wrap) return;
-  wrap.classList.toggle("hidden", !isAdmin);
-  wrap.querySelectorAll("button").forEach(b=> b.classList.toggle("active", b.dataset.scope === STATE.dashScope));
-  const cap = document.getElementById("dash-scope-caption");
-  if(cap){
-    if(!isAdmin) cap.textContent = "Tus procesos asignados";
-    else cap.textContent = STATE.dashScope === "personal" ? "Solo los procesos asignados a ti" : "Todos los procesos del sistema";
-  }
+  wrap.hidden = !isAdmin || STATE.view==="caso" || STATE.view==="informes";
+  wrap.querySelectorAll("button").forEach(b=> b.setAttribute("aria-pressed", String(b.dataset.scope === STATE.dashScope)));
 }
 function initDashScope(){
   const isAdmin = STATE.me && STATE.me.role === "admin";
   let saved = null;
   try{ saved = localStorage.getItem("ocid_dash_scope"); }catch(e){}
   STATE.dashScope = (isAdmin && saved === "personal") ? "personal" : "admin";
+  try{ const m = localStorage.getItem("ocid_modo"); if(["etapas","lista","responsables"].includes(m)) STATE.modo = m; }catch(e){}
+  const ruta = parseRoute(); go(ruta.view, ruta.id, {fromHistory:true});
   updateScopeToggleUI();
 }
 document.querySelectorAll("#dash-scope-toggle button").forEach(b=> b.addEventListener("click", ()=>{
   STATE.dashScope = b.dataset.scope;
   try{ localStorage.setItem("ocid_dash_scope", STATE.dashScope); }catch(e){}
   updateScopeToggleUI();
-  renderDashboard();
+  renderCurrentView();
 }));
 async function refreshAll(){
   await reloadProcesses();
+  STATE.cargado = true;
   renderCurrentView();
-  updateGlobalTasksBadge();
 }
 
 /* ============================================================
-   5. NAVEGACIÓN / SIDEBAR
+   5. NAVEGACIÓN
+   Cada pantalla tiene su dirección (#/hoy, #/proceso/12...), así que los botones
+   Atrás y Adelante del navegador y del celular funcionan.
    ============================================================ */
-function isMobileViewport(){ return window.innerWidth <= 900; }
-function openSidebar(){
-  document.getElementById("sidebar").classList.remove("collapsed");
-  if(isMobileViewport()) document.getElementById("sidebar-backdrop").classList.add("show");
+const VIEWS = { hoy:"Hoy", procesos:"Procesos", calendario:"Calendario", informes:"Informes", caso:"Proceso" };
+function parseRoute(){
+  const m = /^#\/(proceso)\/(\d+)$/.exec(location.hash);
+  if(m) return { view:"caso", id:Number(m[2]) };
+  const v = location.hash.replace(/^#\//,"");
+  return { view: VIEWS[v] && v!=="caso" ? v : "hoy", id:null };
 }
-function closeSidebar(){
-  document.getElementById("sidebar").classList.add("collapsed");
-  document.getElementById("sidebar-backdrop").classList.remove("show");
+function notaSinGuardar(){
+  const wrap = document.getElementById("notas-wrap");
+  return !!wrap && [...wrap.querySelectorAll("textarea")].some(t=> t.value.trim() !== t.defaultValue.trim());
 }
-function toggleSidebar(){
-  const collapsed = document.getElementById("sidebar").classList.contains("collapsed");
-  if(collapsed) openSidebar(); else closeSidebar();
+function go(view, id, opts = {}){
+  if(STATE.view==="caso" && (view!=="caso" || id!==STATE.currentProcessId) && !opts.force && notaSinGuardar()
+     && !confirm("Tienes una nota sin guardar. ¿Salir y perderla?")){
+    if(opts.fromHistory) history.pushState(null,"","#/proceso/"+STATE.currentProcessId);
+    return;
+  }
+  const hash = view==="caso" ? "#/proceso/"+id : "#/"+view;
+  if(!opts.fromHistory && location.hash!==hash) history.pushState(null,"",hash);
+  if(view!=="caso" || id!==STATE.currentProcessId) document.getElementById("view-caso").innerHTML = "";
+  STATE.view = view;
+  STATE.currentProcessId = view==="caso" ? id : null;
+  document.querySelectorAll(".view").forEach(v=> v.classList.toggle("active", v.id==="view-"+view));
+  const activo = view==="caso" ? "procesos" : view;
+  document.querySelectorAll("[data-view]").forEach(b=>{ if(b.dataset.view===activo) b.setAttribute("aria-current","page"); else b.removeAttribute("aria-current"); });
+  document.title = (VIEWS[view]||"")+" | OCID Procesos";
+  updateScopeToggleUI();
+  renderCurrentView();
+  window.scrollTo(0,0);
 }
-// En móvil el panel arranca cerrado para dejar toda la pantalla al contenido.
-if(isMobileViewport()) document.getElementById("sidebar").classList.add("collapsed");
-document.getElementById("sidebar-backdrop").addEventListener("click", closeSidebar);
-
-document.querySelectorAll(".sb-item[data-view]").forEach(el=>{
-  el.addEventListener("click",()=>{
-    document.querySelectorAll(".sb-item[data-view]").forEach(x=>x.classList.remove("active"));
-    el.classList.add("active");
-    document.querySelectorAll(".sb-item[data-view]").forEach(x=> x===el ? x.setAttribute("aria-current","page") : x.removeAttribute("aria-current"));
-    STATE.view = el.dataset.view;
-    document.getElementById("view-sub").textContent = "";
-    document.querySelectorAll(".view").forEach(v=>v.classList.remove("active"));
-    document.getElementById("view-"+STATE.view).classList.add("active");
-    const titles={dashboard:"Dashboard",kanban:"Vista Kanban",table:"Vista Tabla",calendar:"Calendario",stats:"Estadísticas"};
-    document.getElementById("view-title").textContent = titles[STATE.view];
-    renderCurrentView();
-    if(isMobileViewport()) closeSidebar();
-  });
-});
-document.querySelectorAll(".sb-item[data-filter-state]").forEach(el=>{
-  el.addEventListener("click",()=>{
-    STATE.filters.quick = el.dataset.filterState;
-    STATE.filters.mine = false;
-    document.querySelector('.sb-item[data-view="table"]').click();
-  });
-});
-// Las tarjetas del tablero abren la tabla ya filtrada (respetando la vista Administrador / Personal).
-document.querySelectorAll("[data-kpi]").forEach(el=> el.addEventListener("click",()=> openTableWith(el.dataset.kpi)));
-function openTableWith(quick){
-  STATE.filters = {estado:new Set(),anio:new Set(),prioridad:new Set(),quick, mine:STATE.dashScope==="personal"};
-  STATE.search = "";
-  document.querySelector('.sb-item[data-view="table"]').click();
-}
-document.getElementById("btn-toggle-sidebar").addEventListener("click", toggleSidebar);
-document.getElementById("theme-toggle").addEventListener("click",async ()=>{
-  const html=document.documentElement;
-  const next = html.getAttribute("data-theme")==="dark"?"light":"dark";
-  html.setAttribute("data-theme", next);
-  document.getElementById("theme-toggle").querySelector(".dot").textContent = next==="dark"?"☀":"☾";
-  document.getElementById("theme-toggle").setAttribute("aria-checked", String(next==="dark"));
-  // El tema es una preferencia de cada navegador: ya no se guarda en la base compartida.
-  try{ localStorage.setItem("ocid-theme", next); }catch(e){}
-});
+document.querySelectorAll("[data-view]").forEach(b=> b.addEventListener("click",()=> go(b.dataset.view)));
+window.addEventListener("popstate",()=>{ if(!STATE.me) return; closeModal(); const r = parseRoute(); go(r.view, r.id, {fromHistory:true}); });
 
 function renderCurrentView(){
-  if(STATE.view==="dashboard") renderDashboard();
-  else if(STATE.view==="kanban") renderKanban();
-  else if(STATE.view==="table") renderTable();
-  else if(STATE.view==="calendar") renderCalendar();
-  else if(STATE.view==="stats") renderStats();
+  if(!STATE.cargado) return; // aún sin datos: se dibuja al terminar la primera carga
+  if(STATE.view==="hoy") renderHoy();
+  else if(STATE.view==="procesos") renderProcesos();
+  else if(STATE.view==="calendario") renderCalendar();
+  else if(STATE.view==="informes") renderStats();
+  else if(STATE.view==="caso") renderCaso();
 }
 
-function renderSidebarCounts(){
-  const total = STATE.processes.length;
-  const archived = STATE.processes.filter(p=>p.estado==="Archivado").length;
-  const active = total-archived;
-  const overdue = STATE.processes.filter(p=>getOverdueTerms(p).length>0).length;
-  document.getElementById("cnt-active").textContent = active;
-  document.getElementById("cnt-overdue").textContent = overdue;
-  document.getElementById("cnt-archived").textContent = archived;
+/* ---- Menú de la cuenta y tema ---- */
+const cuentaBtn = document.getElementById("btn-cuenta"), cuentaMenu = document.getElementById("cuenta-menu");
+function toggleCuenta(open){ cuentaMenu.hidden = !open; cuentaBtn.setAttribute("aria-expanded", String(open)); }
+cuentaBtn.addEventListener("click",(e)=>{ e.stopPropagation(); toggleCuenta(cuentaMenu.hidden); });
+document.addEventListener("click",(e)=>{ if(!cuentaMenu.hidden && !e.target.closest("#theme-toggle")) toggleCuenta(false); });
+function setTheme(t){
+  document.documentElement.setAttribute("data-theme", t);
+  document.getElementById("theme-toggle").setAttribute("aria-checked", String(t==="dark"));
 }
+document.getElementById("theme-toggle").addEventListener("click",()=>{
+  const next = document.documentElement.getAttribute("data-theme")==="dark" ? "light" : "dark";
+  setTheme(next);
+  try{ localStorage.setItem("ocid-theme", next); }catch(e){} // preferencia de cada navegador
+});
 
 /* ============================================================
    6. TÉRMINOS: helpers sobre un proceso
@@ -597,158 +586,350 @@ function getUpcomingTerms(p, days){
 }
 
 /* ============================================================
-   7. DASHBOARD
+   7. ETAPAS: la ruta de un proceso
    ============================================================ */
-function renderDashboard(){
-  const ps = scopedProcesses();
-  const scopeIds = new Set(ps.map(p=>p.id));
-  const archived = ps.filter(p=>p.estado==="Archivado");
-  const activos = ps.filter(p=>p.estado!=="Archivado");
-  const investigacion = ps.filter(p=>p.estado==="Investigación disciplinaria");
-  const indagacion = ps.filter(p=>p.estado==="Indagación previa");
-  const vencen7 = ps.filter(p=>getUpcomingTerms(p,7).length>0);
-  const nVencidos = ps.filter(p=>getOverdueTerms(p).length>0).length;
-  document.getElementById("kpi-vencidos").textContent = nVencidos;
-  document.querySelector('[data-kpi="__vencidos__"]').classList.toggle("bad", nVencidos>0);
-  document.querySelector('[data-kpi="__vencen7__"]').classList.toggle("warn", vencen7.length>0);
-  document.getElementById("kpi-activos").textContent = activos.length;
-  document.getElementById("kpi-investigacion").textContent = investigacion.length;
-  document.getElementById("kpi-indagacion").textContent = indagacion.length;
-  document.getElementById("kpi-archivados").textContent = archived.length;
-  document.getElementById("kpi-vencen").textContent = vencen7.length;
-
-  // alertas
-  let alertItems = [];
-  ps.forEach(p=>{
-    getOverdueTerms(p).forEach(t=> alertItems.push({p,t}));
-    getUpcomingTerms(p,7).forEach(t=> alertItems.push({p,t}));
-  });
-  alertItems.sort((a,b)=> a.t.fechaVence.localeCompare(b.t.fechaVence));
-  document.getElementById("alert-cnt").textContent = alertItems.length;
-  const alertsEl = document.getElementById("alerts-list");
-  alertsEl.innerHTML = alertItems.length? alertItems.slice(0,10).map(a=>`
-    <div class="alert-row due" data-open="${a.p.id}">
-      <div class="txt">
-        <div class="radicado">${esc(a.p.radicado||"(sin radicado)")} — ${esc(a.t.nombre)}</div>
-        <div class="meta">${esc(a.p.investigado||"")} · ${fmtDate(a.t.fechaVence)}</div>
-      </div>
-      ${plazoChip(a.t.fechaVence)}
-    </div>`).join("") + (alertItems.length>10?`<div class="empty-hint">Se muestran las 10 más urgentes de ${alertItems.length}. Usa las tarjetas de arriba para ver todas.</div>`:"") : `<div class="empty-hint">No hay alertas de términos por ahora.</div>`;
-  alertsEl.querySelectorAll("[data-open]").forEach(el=> el.addEventListener("click",()=>openProcessModal(Number(el.dataset.open))));
-
-  // distribución de procesos (pizza: archivados, investigación, indagación)
-  renderDistribucionPie(archived.length, investigacion.length, indagacion.length, ps.length, ps.filter(p=>p.estado==="Pliego de cargos").length);
-
-  // actividad reciente (compacta)
-  sbClient.from("historial").select("*").order("fecha",{ascending:false}).limit(300).then(({data, error})=>{
-    if(error) throw error;
-    const all = (data||[]).map(h=>fromRow("historial",h)).filter(h=> scopeIds.has(h.processId));
-    const el = document.getElementById("recent-activity");
-    const top = all.slice(0,5);
-    el.innerHTML = top.length? top.map(h=>{
-      const p = ps.find(x=>x.id===h.processId);
-      return `<div class="alert-row" data-open="${h.processId}"><div class="txt"><div class="radicado">${esc(p?p.radicado:"Proceso")}</div><div class="meta">${esc(h.cambio)} · ${new Date(h.fecha).toLocaleString("es-CO")}</div></div></div>`;
-    }).join("") : `<div class="empty-hint">Aún no hay actividad registrada.</div>`;
-    el.querySelectorAll("[data-open]").forEach(x=>x.addEventListener("click",()=>openProcessModal(Number(x.dataset.open))));
-  });
-
-  // mini calendario del mes actual con puntos
-  renderMiniCalendar();
-
-  // recientes
-  const rec = [...ps].sort((a,b)=>(b.actualizadoEn||"").localeCompare(a.actualizadoEn||"")).slice(0,6);
-  const recEl = document.getElementById("recent-processes");
-  recEl.innerHTML = rec.length? rec.map(p=>`
-    <div class="alert-row" data-open="${p.id}">
-      <div class="txt"><div class="radicado">${esc(p.radicado||"(sin radicado)")}</div><div class="meta">${esc(p.investigado||"")}</div></div>
-      ${estadoBadge(p)}
-    </div>`).join("") : `<div class="empty-hint">Crea tu primer proceso para verlo aquí.</div>`;
-  recEl.querySelectorAll("[data-open]").forEach(el=> el.addEventListener("click",()=>openProcessModal(Number(el.dataset.open))));
+const ETAPAS = [
+  {estado:"Indagación previa", corto:"Indagación", fecha:"fechaIndagacion"},
+  {estado:"Investigación disciplinaria", corto:"Investigación", fecha:"fechaInvestigacion"},
+  {estado:"Pliego de cargos", corto:"Pliego de cargos", fecha:"fechaPliego"},
+  {estado:"Archivado", corto:"Archivo", fecha:"fechaArchivo"},
+];
+function etapaIdx(p){ return ETAPAS.findIndex(e=>e.estado===p.estado); }
+function etapaLabel(p){ return p.motivoArchivo ? `${p.estado} (${p.motivoArchivo})` : (p.estado||"Sin estado"); }
+// Ruta en pequeño: las cuatro etapas como flechas, llenas hasta la actual.
+function rutaMini(p){
+  const i = etapaIdx(p), fin = p.estado==="Archivado";
+  return `<span class="ruta ${fin?"fin":""}" aria-hidden="true">${ETAPAS.map((_,k)=>`<i class="${k<i?"on":k===i?"on now":""}"></i>`).join("")}</span>`;
+}
+function rutaGrande(p){
+  const i = etapaIdx(p);
+  const dias = (a,b)=> Math.round((new Date(b+"T00:00:00")-new Date(a+"T00:00:00"))/86400000);
+  let prev = p.fechaInforme || null, desde = "el informe";
+  return `<ol class="ruta-g">${ETAPAS.map((e,k)=>{
+    const f = p[e.fecha], n = f && prev ? dias(prev,f) : null;
+    const ref = desde;
+    if(f){ prev = f; desde = e.corto.toLowerCase(); }
+    const cls = k===i ? "now" : (f || k<i) ? "on" : "";
+    const pie = f ? fmtDate(f) : k===i ? "Etapa actual, sin fecha" : k<i ? "Sin fecha" : "Pendiente";
+    return `<li class="${cls}" ${k===i?'aria-current="step"':""}><b>${e.corto}</b><span>${pie}</span>${n>0?`<small>${n} día${n===1?"":"s"} desde ${ref}</small>`:""}</li>`;
+  }).join("")}</ol>`;
 }
 
-function renderDistribucionPie(nArchivados, nInvestigacion, nIndagacion, total, nPliego){
-  nPliego = nPliego || 0;
-  const el = document.getElementById("pie-distribucion");
-  if(!total){ el.innerHTML = `<div class="empty-hint">Crea procesos para ver la distribución.</div>`; return; }
-  const otros = Math.max(0, total - nArchivados - nInvestigacion - nIndagacion - nPliego);
-  const segments = [
-    {label:"Archivados", value:nArchivados, color:"var(--text-muted)"},
-    {label:"Investigación", value:nInvestigacion, color:"var(--accent)"},
-    {label:"Indagación", value:nIndagacion, color:"var(--info)"},
-    {label:"Pliego de cargos", value:nPliego, color:"var(--brand-purple)"},
-  ];
-  if(otros>0) segments.push({label:"Otros estados", value:otros, color:"var(--border)"});
-  const R=78, CX=86, CY=86;
-  let acc = 0;
-  const resolvedColors = segments.map(s=>{
-    const tmp = document.createElement("div"); tmp.style.color = s.color; document.body.appendChild(tmp);
-    const c = getComputedStyle(tmp).color; tmp.remove(); return c;
-  });
-  let paths = "";
-  segments.forEach((s,i)=>{
-    if(s.value<=0) return;
-    const frac = s.value/total;
-    const startAngle = acc*2*Math.PI - Math.PI/2;
-    acc += frac;
-    const endAngle = acc*2*Math.PI - Math.PI/2;
-    const x1 = CX + R*Math.cos(startAngle), y1 = CY + R*Math.sin(startAngle);
-    const x2 = CX + R*Math.cos(endAngle), y2 = CY + R*Math.sin(endAngle);
-    const large = frac>0.5 ? 1 : 0;
-    if(frac>=0.9999){
-      paths += `<circle cx="${CX}" cy="${CY}" r="${R}" fill="${resolvedColors[i]}"></circle>`;
-    } else {
-      paths += `<path d="M${CX},${CY} L${x1.toFixed(2)},${y1.toFixed(2)} A${R},${R} 0 ${large} 1 ${x2.toFixed(2)},${y2.toFixed(2)} Z" fill="${resolvedColors[i]}"></path>`;
-    }
-  });
-  const svg = `<svg viewBox="0 0 172 172" width="172" height="172" aria-hidden="true">${paths}<circle cx="${CX}" cy="${CY}" r="50" fill="var(--surface)"></circle><text x="${CX}" y="${CY+4}" text-anchor="middle" class="pie-n">${total}</text><text x="${CX}" y="${CY+20}" text-anchor="middle" class="pie-l">procesos</text></svg>`;
-  const legend = segments.filter(s=>s.value>0).map(s=>`
-    <div class="li"><span class="sw" style="background:${s.color};"></span><span class="lbl2">${esc(s.label)}</span><span class="num">${s.value}</span></div>`).join("");
-  el.innerHTML = `<div class="pie-wrap"><div>${svg}</div><div class="pie-legend">${legend}</div></div>`;
-}
-
-async function renderMiniCalendar(){
-  const scoped = scopedProcesses();
-  const scopeIds = new Set(scoped.map(p=>p.id));
-  const acts = (await DB.all("actuaciones")).filter(a=> scopeIds.has(a.processId));
-  const now = new Date(); const y=now.getFullYear(), m=now.getMonth();
-  const first = new Date(y,m,1); const startWd = first.getDay();
-  const daysInMonth = new Date(y,m+1,0).getDate();
-  let html = `<div class="cal-grid mini">`;
-  ["D","L","M","X","J","V","S"].forEach(d=> html+=`<div class="cal-dow">${d}</div>`);
-  for(let i=0;i<startWd;i++) html+=`<div class="cal-cell other"></div>`;
-  const termsByDay = {};
-  scoped.forEach(p=> getAllTerms(p).forEach(t=>{ if(!t.cumplido && t.fechaVence){ (termsByDay[t.fechaVence]=termsByDay[t.fechaVence]||[]).push(t); } }));
-  const actsByDay = {};
-  acts.forEach(a=>{ (actsByDay[a.fecha]=actsByDay[a.fecha]||[]).push(a); });
-  for(let d=1; d<=daysInMonth; d++){
-    const key = ymd(new Date(y,m,d));
-    const isToday = key===todayStr();
-    let dots="";
-    if(termsByDay[key]) dots += `<div style="display:flex;gap:2px;justify-content:center;margin-top:3px;"><span class="dot-ind ${key<=todayStr()?'red':'yellow'}"></span></div>`;
-    if(actsByDay[key]) dots += `<div style="display:flex;gap:2px;justify-content:center;margin-top:1px;"><span class="dot-ind green"></span></div>`;
-    html += `<div class="cal-cell ${isToday?'today':''}"><div class="dnum">${d}</div>${dots}</div>`;
+/* ---- Cambio de etapa: reglas únicas para el formulario y para "Avanzar etapa" ---- */
+function aplicarEtapa(p, updated, isNew){
+  const r = { autoArchived:false, terminosCerrados:0 };
+  if(updated.estado==="Inhibitorio"){
+    updated.estado = "Archivado"; updated.motivoArchivo = "Inhibitorio"; r.autoArchived = true;
+  } else if(updated.motivoArchivo && updated.estado!=="Archivado"){
+    updated.motivoArchivo = ""; // al reactivar se limpia el motivo del archivo automático
   }
-  for(let i=(startWd+daysInMonth)%7; i>0 && i<7; i++) html+=`<div class="cal-cell other"></div>`;
-  html += `</div>`;
-  document.getElementById("mini-calendar").innerHTML = html;
+  // Al entrar a una etapa se sella su fecha si aún no la tiene. Las anteriores nunca se borran.
+  if(p.estado !== updated.estado || isNew){
+    const campo = ESTADO_A_FECHA[updated.estado];
+    if(campo && !updated[campo]) updated[campo] = todayStr();
+  }
+  if(updated.estado==="Archivado" && !updated.fechaArchivo) updated.fechaArchivo = todayStr();
+  // Los términos pendientes de la etapa anterior ya no aplican: se cierran para que no sigan saliendo vencidos.
+  if(!isNew && p.estado !== updated.estado && Array.isArray(updated.terminos)){
+    updated.terminos = updated.terminos.map(t=>{ if(t.cumplido) return t; r.terminosCerrados++; return { ...t, cumplido:true }; });
+  }
+  return r;
+}
+function sumarMeses(baseStr, meses){
+  const d = new Date((baseStr||todayStr())+"T00:00:00"), dia = d.getDate();
+  d.setMonth(d.getMonth()+meses);
+  if(d.getDate()!==dia) d.setDate(0); // el mes destino no tiene ese día (30 nov + 3 meses): último día del mes
+  return ymd(d);
+}
+function openAvanzar(id, destino){
+  const p = STATE.processes.find(x=>x.id===id); if(!p) return;
+  const i = etapaIdx(p), siguiente = destino || (i>=0 && i<ETAPAS.length-1 ? ETAPAS[i+1].estado : ETAPAS[0].estado);
+  const abiertos = (p.terminos||[]).filter(t=>!t.cumplido).length;
+  const vigente = p.fechaVencimiento && p.fechaVencimiento>=todayStr() ? p.fechaVencimiento : "";
+  const ov = smallModal(`${p.radicado}: pasar de etapa`, `
+    <p class="ayuda">Ahora está en <b>${esc(etapaLabel(p))}</b>.</p>
+    <div class="field"><label class="field-label">Pasa a</label><select id="av-estado">${ESTADOS.filter(e=>e!==p.estado).map(e=>`<option value="${e}" ${e===siguiente?"selected":""}>${e==="Inhibitorio"?"Inhibitorio (se archiva)":e}</option>`).join("")}</select></div>
+    <div class="field" id="av-fecha-wrap"><label class="field-label">Fecha del cambio</label><input type="date" id="av-fecha" value="${todayStr()}"></div>
+    <div class="field" id="av-vence-wrap"><label class="field-label">Nuevo vencimiento</label>
+      <div class="fila"><input type="date" id="av-vence" value="${vigente}"><button type="button" class="btn sm" data-meses="3">+3 meses</button><button type="button" class="btn sm" data-meses="6">+6 meses</button></div>
+      <p class="ayuda">Los meses se cuentan desde la fecha del cambio.${p.fechaVencimiento?` El vencimiento actual es ${fmtDate(p.fechaVencimiento)}.`:""} Sin fecha no habrá alertas de este plazo.</p></div>
+    <div class="field"><label class="field-label">Nota para el expediente (opcional)</label><textarea id="av-nota" rows="2"></textarea></div>
+    ${abiertos?`<p class="aviso">${abiertos===1?"El término pendiente de esta etapa quedará marcado como cumplido.":`Los ${abiertos} términos pendientes de esta etapa quedarán marcados como cumplidos.`}</p>`:""}
+    <div class="acciones"><button class="btn" id="av-cancel">Cancelar</button><button class="btn primary" id="av-save">Pasar de etapa</button></div>`);
+  const $ = s=> ov.querySelector(s);
+  const sync = ()=>{
+    const e = $("#av-estado").value, campo = ESTADO_A_FECHA[e==="Inhibitorio"?"Archivado":e];
+    $("#av-vence-wrap").hidden = e==="Archivado" || e==="Inhibitorio";
+    $("#av-fecha-wrap").hidden = !campo;
+    $("#av-fecha").value = (campo && p[campo]) || todayStr();
+  };
+  $("#av-estado").addEventListener("change", sync); sync();
+  ov.querySelectorAll("[data-meses]").forEach(b=> b.addEventListener("click",()=>{ $("#av-vence").value = sumarMeses($("#av-fecha").value, Number(b.dataset.meses)); }));
+  $("#av-cancel").addEventListener("click",()=>ov.remove());
+  $("#av-save").addEventListener("click", async ()=>{
+    const btn = $("#av-save"); btn.disabled = true;
+    try{
+      const actual = await DB.get("processes", id); // versión del servidor: otro usuario pudo cambiarla
+      if(!actual) throw new Error("Ese proceso ya no existe o no tienes acceso.");
+      if(actual.estado!==p.estado) throw new Error(`Otro usuario ya lo pasó a "${actual.estado}". Cierra esta ventana y revísalo.`);
+      const e = $("#av-estado").value, campo = ESTADO_A_FECHA[e==="Inhibitorio"?"Archivado":e];
+      const upd = { ...actual, estado:e };
+      if(campo) upd[campo] = $("#av-fecha").value || todayStr();
+      if(!$("#av-vence-wrap").hidden) upd.fechaVencimiento = $("#av-vence").value;
+      const r = aplicarEtapa(actual, upd, false);
+      const campos = { estado:upd.estado, motivoArchivo:upd.motivoArchivo, fechaVencimiento:upd.fechaVencimiento, actualizadoEn:new Date().toISOString() };
+      if(campo) campos[campo] = upd[campo];
+      if(r.terminosCerrados) campos.terminos = upd.terminos;
+      Object.keys(campos).forEach(k=> campos[k]===undefined && delete campos[k]);
+      await DB.patch("processes", id, campos);
+      const nota = $("#av-nota").value.trim();
+      ov.remove();
+      if(nota) await DB.add("notas_items",{ processId:id, content:nota, fecha:new Date().toISOString() });
+      await logHistorial(id, `Etapa: ${actual.estado} → ${etapaLabel(upd)}${r.terminosCerrados?` (${r.terminosCerrados} término(s) de la etapa anterior marcados como cumplidos)`:""}`);
+      toast(`${p.radicado} pasó a ${etapaLabel(upd)}`,"ok");
+      await refreshAll();
+    }catch(err){ toast("No se pudo cambiar la etapa: "+(err.message||err),"err"); btn.disabled = false; }
+  });
+}
+function openVencimiento(id){
+  const p = STATE.processes.find(x=>x.id===id); if(!p) return;
+  const ov = smallModal(`${p.radicado}: vencimiento`, `
+    <div class="field"><label class="field-label">El proceso vence el</label>
+      <div class="fila"><input type="date" id="ve-fecha" value="${p.fechaVencimiento||""}"><button type="button" class="btn sm" data-meses="3">+3 meses</button><button type="button" class="btn sm" data-meses="6">+6 meses</button></div>
+      <p class="ayuda">Los meses se suman ${p.fechaVencimiento?"al vencimiento actual":"desde hoy"}.</p></div>
+    <div class="field"><label class="field-label">Motivo (queda en el historial)</label><input type="text" id="ve-motivo" placeholder="Ej: Prórroga"></div>
+    <div class="acciones"><button class="btn" id="ve-cancel">Cancelar</button><button class="btn primary" id="ve-save">Guardar fecha</button></div>`);
+  ov.querySelectorAll("[data-meses]").forEach(b=> b.addEventListener("click",()=>{ ov.querySelector("#ve-fecha").value = sumarMeses(p.fechaVencimiento, Number(b.dataset.meses)); }));
+  ov.querySelector("#ve-cancel").addEventListener("click",()=>ov.remove());
+  ov.querySelector("#ve-save").addEventListener("click", async (e)=>{
+    const f = ov.querySelector("#ve-fecha").value, motivo = ov.querySelector("#ve-motivo").value.trim();
+    e.target.disabled = true;
+    try{
+      await DB.patch("processes", id, { fechaVencimiento:f, actualizadoEn:new Date().toISOString() });
+      await logHistorial(id, `Vencimiento: ${fmtDate(p.fechaVencimiento)} → ${fmtDate(f)}${motivo?`. Motivo: ${motivo}`:""}`);
+      ov.remove(); toast("Fecha guardada","ok"); await refreshAll();
+    }catch(err){ toast("No se pudo guardar la fecha: "+(err.message||err),"err"); e.target.disabled = false; }
+  });
 }
 
 /* ============================================================
-   8. KANBAN
+   7b. PENDIENTES: una sola lista con términos, actuaciones, tareas y vencimientos
+   ============================================================ */
+const TIPO = { vence:"Vencimiento", termino:"Término", actuacion:"Actuación", tarea:"Tarea" };
+function pendientesDe(p){
+  const items = [], abierto = p.estado!=="Archivado";
+  if(abierto && p.fechaVencimiento) items.push({ tipo:"vence", p, fecha:p.fechaVencimiento, titulo:"Vence el proceso" });
+  if(abierto) (p.terminos||[]).forEach(t=>{ if(!t.cumplido && t.fechaVence) items.push({ tipo:"termino", p, t, fecha:t.fechaVence, titulo:t.nombre }); });
+  if(abierto) STATE.acts.forEach(a=>{ if(a.processId===p.id && !a.completado) items.push({ tipo:"actuacion", p, a, fecha:a.fecha, hora:a.hora||"", titulo:a.titulo||a.descripcion||"Actuación" }); });
+  STATE.tareas.forEach(t=>{ if(t.processId===p.id && !t.hecha) items.push({ tipo:"tarea", p, tarea:t, fecha:null, titulo:t.titulo }); });
+  return items;
+}
+function ordenar(items){ return items.sort((a,b)=> (a.fecha||"9999").localeCompare(b.fecha||"9999") || (a.hora||"").localeCompare(b.hora||"")); }
+function grupoDe(it){
+  if(!it.fecha) return "tareas";
+  if(it.fecha<todayStr()) return "atrasado";
+  if(it.fecha===todayStr()) return "hoy";
+  return diasHabilesHasta(it.fecha)<=7 ? "semana" : "luego";
+}
+function tiempoDe(it){
+  if(!it.fecha) return { txt:"", kind:"" };
+  if(it.tipo!=="actuacion") return plazoInfo(it.fecha);
+  if(it.fecha<todayStr()) return { txt:"Ya pasó, sin marcar", kind:"red" };
+  if(it.fecha===todayStr()) return { txt: it.hora ? `Hoy, ${it.hora}` : "Hoy", kind:"red" };
+  const n = diasHabilesHasta(it.fecha);
+  return { txt: (n===0 ? "Día no hábil" : n===1 ? "En 1 día hábil" : `En ${n} días hábiles`)+(it.hora?`, ${it.hora}`:""), kind: n<=7?"yellow":"" };
+}
+function fechaBloque(f){
+  if(!f) return `<span class="dia sin"></span>`;
+  const d = new Date(f+"T00:00:00");
+  return `<span class="dia"><b>${d.getDate()}</b>${d.toLocaleDateString("es-CO",{month:"short"}).replace(".","")}</span>`;
+}
+function itemHTML(it, i, enCaso){
+  const t = tiempoDe(it), cierre = {termino:"Cumplido", actuacion:"Hecha", tarea:"Hecha"}[it.tipo];
+  const sub = enCaso ? TIPO[it.tipo]+(it.a && it.a.responsable?`, a cargo de ${it.a.responsable}`:"") : `${it.p.radicado||"(sin radicado)"}, ${it.p.investigado||"sin investigado"}`;
+  return `<li class="item ${t.kind}" data-tipo="${it.tipo}">
+    ${fechaBloque(it.fecha)}
+    ${enCaso ? `<div class="item-main"><b>${esc(it.titulo)}</b><span>${esc(sub)}</span>${it.a && it.a.descripcion?`<span>${esc(it.a.descripcion)}</span>`:""}</div>`
+             : `<button type="button" class="item-main" data-abrir="${it.p.id}"><b>${esc(it.titulo)}</b><span>${esc(sub)}</span></button>`}
+    <span class="tiempo">${esc(t.txt)}</span>
+    <span class="item-acc">${it.tipo==="vence"
+      ? `<button class="btn sm" data-fecha="${i}">Cambiar fecha</button>${enCaso?"":`<button class="btn sm fuerte" data-avanzar="${i}">Avanzar etapa</button>`}`
+      : `<button class="btn sm fuerte" data-cerrar="${i}">✓ ${cierre}</button>${enCaso?`<button class="btn sm ghost" data-borrar="${i}" aria-label="Eliminar ${esc(it.titulo)}">✕</button>`:""}`}</span>
+  </li>`;
+}
+function bindItems(root, items){
+  const on = (attr, fn)=> root.querySelectorAll(`[data-${attr}]`).forEach(b=> b.addEventListener("click",()=> fn(items[Number(b.dataset[attr])], b)));
+  root.querySelectorAll("[data-abrir]").forEach(b=> b.addEventListener("click",()=> go("caso", Number(b.dataset.abrir))));
+  on("avanzar", it=> openAvanzar(it.p.id));
+  on("fecha", it=> openVencimiento(it.p.id));
+  on("cerrar", async (it,b)=>{
+    b.disabled = true;
+    try{ await marcarItem(it, true); }catch(err){ b.disabled = false; throw err; }
+    toast(`Listo: ${it.titulo}`,"ok",{ label:"Deshacer", fn: async ()=>{ await marcarItem(it, false); await refreshAll(); } });
+    await refreshAll();
+  });
+  on("reabrir", async (it,b)=>{ b.disabled = true; await marcarItem(it, false); await refreshAll(); });
+  on("borrar", async (it)=>{
+    if(!confirm(`¿Eliminar "${it.titulo}"? Esta acción no se puede deshacer.`)) return;
+    if(it.tipo==="termino") await saveTerminos(it.p.id, ts=>{ ts.splice(locateTermino(ts,it.t),1); }, `Término eliminado: ${it.titulo} (vencía ${fmtDate(it.fecha)})`);
+    else {
+      await DB.del(it.tipo==="tarea"?"tareas":"actuaciones", (it.tarea||it.a).id);
+      await logHistorial(it.p.id, `${TIPO[it.tipo]} eliminada: ${it.titulo}`);
+    }
+    toast("Eliminado","ok"); await refreshAll();
+  });
+}
+async function marcarItem(it, hecho){
+  const id = it.p.id;
+  if(it.tipo==="termino"){
+    await saveTerminos(id, ts=>{ const k = locateTermino(ts, it.t); ts[k] = { ...ts[k], cumplido:hecho }; it.t = ts[k]; },
+      `Término ${hecho?"cumplido":"vuelto a pendiente"}: ${it.titulo} (vence ${fmtDate(it.t.fechaVence)})`);
+  } else if(it.tipo==="actuacion"){
+    await DB.patch("actuaciones", it.a.id, { completado:hecho });
+    await logHistorial(id, `Actuación "${it.titulo}" marcada como ${hecho?"cumplida":"pendiente"}`);
+  } else {
+    await DB.patch("tareas", it.tarea.id, { hecha:hecho });
+    await logHistorial(id, `Tarea "${it.titulo}" marcada como ${hecho?"hecha":"pendiente"}`);
+  }
+}
+// Lee la lista actual del servidor, aplica el cambio y guarda solo los términos,
+// para no borrar lo que otro usuario (o el servidor de alertas) haya escrito.
+async function saveTerminos(id, change, histMsg){
+  const actual = await DB.get("processes", id);
+  if(!actual) throw new Error("Ese proceso ya no existe o no tienes acceso.");
+  const ts = [...(actual.terminos||[])];
+  change(ts);
+  await DB.patch("processes", id, { terminos:ts, actualizadoEn:new Date().toISOString() });
+  await logHistorial(id, histMsg);
+}
+function locateTermino(ts, t){
+  const k = ts.findIndex(x=> x.nombre===t.nombre && x.fechaVence===t.fechaVence && x.fechaInicio===t.fechaInicio && !!x.cumplido===!!t.cumplido);
+  if(k<0) throw new Error("Otro usuario cambió este término. Recarga la página.");
+  return k;
+}
+
+/* ============================================================
+   7c. HOY
+   ============================================================ */
+function renderHoy(){
+  const ps = scopedProcesses(), el = document.getElementById("hoy-lista");
+  const f = new Date().toLocaleDateString("es-CO",{weekday:"long",day:"numeric",month:"long"});
+  document.getElementById("hoy-fecha").textContent = f[0].toUpperCase()+f.slice(1);
+  const items = ordenar(ps.flatMap(pendientesDe));
+  const g = { atrasado:[], hoy:[], semana:[], luego:[], tareas:[] };
+  items.forEach((it,i)=> g[grupoDe(it)].push([it,i]));
+  const cuenta = (n,uno,varios)=> n ? `${n} ${n===1?uno:varios}` : null;
+  const partes = [cuenta(g.atrasado.length,"atrasado","atrasados"), cuenta(g.hoy.length,"para hoy","para hoy"), cuenta(g.semana.length,"en los próximos 7 días hábiles","en los próximos 7 días hábiles")].filter(Boolean);
+  document.getElementById("hoy-resumen").textContent = partes.length ? `Tienes ${partes.join(", ").replace(/, ([^,]*)$/," y $1")}.` : "No tienes plazos cercanos.";
+  document.querySelectorAll("[data-pendientes]").forEach(b=>{ const n = g.atrasado.length+g.hoy.length; b.textContent = n; b.hidden = !n; });
+
+  const seccion = (k,titulo,ayuda)=> g[k].length ? `<section class="grupo g-${k}"><h2>${titulo} <span class="cnt">${g[k].length}</span></h2>${ayuda?`<p class="ayuda">${ayuda}</p>`:""}<ul class="items">${g[k].map(([it,i])=>itemHTML(it,i)).join("")}</ul></section>` : "";
+  el.innerHTML = !ps.length
+    ? `<div class="vacio"><b>Todavía no hay procesos aquí</b><p>Crea el primero y sus plazos aparecerán en esta lista.</p><button class="btn primary" id="hoy-crear">Nuevo proceso</button></div>`
+    : (seccion("atrasado","Atrasado")+seccion("hoy","Para hoy")+seccion("semana","Próximos 7 días hábiles")+seccion("tareas","Tareas sin fecha")
+      + (g.luego.length?`<details class="grupo" ${STATE.verLuego?"open":""} id="hoy-luego"><summary>Más adelante <span class="cnt">${g.luego.length}</span></summary><ul class="items">${g.luego.map(([it,i])=>itemHTML(it,i)).join("")}</ul></details>`:""))
+      || `<div class="vacio"><b>Todo al día</b><p>No hay plazos, actuaciones ni tareas pendientes.</p></div>`;
+  bindItems(el, items);
+  document.getElementById("hoy-crear")?.addEventListener("click",()=> openProcessForm(null));
+  document.getElementById("hoy-luego")?.addEventListener("toggle",(e)=>{ STATE.verLuego = e.target.open; });
+
+  // Procesos a los que les falta algo para que el sistema pueda avisar o alguien responda por ellos
+  const activos = ps.filter(p=>p.estado!=="Archivado"), isAdmin = STATE.me && STATE.me.role==="admin";
+  const faltas = [
+    ...activos.filter(p=>!p.fechaVencimiento).map(p=>({p, txt:"Sin fecha de vencimiento: no genera alertas", btn:"Poner fecha", fn:()=>openVencimiento(p.id)})),
+    ...(isAdmin ? activos.filter(p=>!STATE.asignados.has(p.id)).map(p=>({p, txt:"Sin responsable asignado", btn:"Asignar", fn:()=>openAsignar(p.id)})) : []),
+  ];
+  const fe = document.getElementById("hoy-faltas");
+  fe.hidden = !faltas.length;
+  fe.innerHTML = faltas.length ? `<h2>Les falta un dato <span class="cnt">${faltas.length}</span></h2><ul class="faltas">${faltas.slice(0,8).map((x,i)=>`<li><button type="button" class="item-main" data-abrir="${x.p.id}"><b>${esc(x.p.radicado||"(sin radicado)")}</b><span>${x.txt}</span></button><button class="btn sm" data-falta="${i}">${x.btn}</button></li>`).join("")}</ul>${faltas.length>8?`<p class="ayuda">Y ${faltas.length-8} más.</p>`:""}` : "";
+  bindItems(fe, []);
+  fe.querySelectorAll("[data-falta]").forEach(b=> b.addEventListener("click", faltas[Number(b.dataset.falta)].fn));
+
+  const ids = new Set(ps.map(p=>p.id));
+  sbClient.from("historial").select("*").order("fecha",{ascending:false}).limit(100).then(({data, error})=>{
+    if(error) throw error;
+    const top = (data||[]).map(h=>fromRow("historial",h)).filter(h=>ids.has(h.processId)).slice(0,6);
+    const he = document.getElementById("hoy-cambios");
+    he.innerHTML = `<h2>Últimos cambios</h2>`+(top.length ? `<ul class="faltas">${top.map(h=>{ const p = ps.find(x=>x.id===h.processId); return `<li><button type="button" class="item-main" data-abrir="${h.processId}"><b>${esc(p.radicado||"(sin radicado)")}</b><span>${esc(h.cambio)}</span><small>${new Date(h.fecha).toLocaleString("es-CO",{day:"numeric",month:"short",hour:"numeric",minute:"2-digit"})}, ${esc(h.usuario||"")}</small></button></li>`; }).join("")}</ul>` : `<p class="ayuda">Aún no hay cambios registrados.</p>`);
+    bindItems(he, []);
+  });
+}
+
+/* ============================================================
+   8. PROCESOS: por etapas, en lista o por responsable
+   ============================================================ */
+function renderProcesos(){
+  const isAdmin = STATE.me && STATE.me.role==="admin";
+  if(STATE.modo==="responsables" && !isAdmin) STATE.modo = "etapas";
+  document.querySelectorAll("#modo button").forEach(b=>{ b.hidden = b.dataset.modo==="responsables" && !isAdmin; b.setAttribute("aria-pressed", String(b.dataset.modo===STATE.modo)); });
+  document.getElementById("proc-etapas").hidden = STATE.modo!=="etapas";
+  document.getElementById("proc-lista").hidden = STATE.modo!=="lista";
+  document.getElementById("proc-resp").hidden = STATE.modo!=="responsables";
+  renderToolbar();
+  if(STATE.modo==="etapas") renderEtapas();
+  else if(STATE.modo==="lista") renderTable();
+  else renderKanban();
+}
+document.querySelectorAll("#modo button").forEach(b=> b.addEventListener("click",()=>{
+  STATE.modo = b.dataset.modo;
+  try{ localStorage.setItem("ocid_modo", STATE.modo); }catch(e){}
+  renderProcesos();
+}));
+function cardHTML(p){
+  const n = pendientesDe(p).filter(i=>i.tipo!=="vence").length;
+  const abierto = p.estado!=="Archivado";
+  return `<div class="kc-top"><span class="rad">${esc(p.radicado||"(sin radicado)")}</span>${p.prioridad==="Alta"?prioBadge(p.prioridad):""}</div>
+    <div class="who">${esc(p.investigado||"Sin investigado")}</div>
+    <div class="kc-pie">${abierto ? (p.fechaVencimiento ? plazoChip(p.fechaVencimiento) : `<span class="badge due-none">Sin vencimiento</span>`) : `<span class="badge due-none">${p.fechaArchivo?"Archivado el "+fmtDate(p.fechaArchivo):"Archivado"}</span>`}${n?`<span class="kc-n">${n} pendiente${n===1?"":"s"}</span>`:""}</div>`;
+}
+function renderEtapas(){
+  const rows = filteredProcesses(true), board = document.getElementById("proc-etapas");
+  const porPlazo = (a,b)=> (a.fechaVencimiento||"9999").localeCompare(b.fechaVencimiento||"9999");
+  const cols = ETAPAS.map(e=>({ titulo:e.corto, estado:e.estado, items: rows.filter(p=>p.estado===e.estado) }));
+  const otros = rows.filter(p=>etapaIdx(p)<0);
+  if(otros.length) cols.splice(3,0,{ titulo:"Otros estados", estado:null, items:otros });
+  board.innerHTML = cols.map((c,k)=>{
+    const fin = c.estado==="Archivado";
+    const items = fin ? [...c.items].sort((a,b)=>(b.fechaArchivo||"").localeCompare(a.fechaArchivo||"")).slice(0,5) : [...c.items].sort(porPlazo);
+    return `<section class="etapa ${fin?"fin":""}" data-etapa="${esc(c.estado||"")}"><h2>${c.titulo}<span class="cnt">${c.items.length}</span></h2>
+      ${items.map(p=>`<article class="kcard" draggable="true" data-id="${p.id}">${cardHTML(p)}</article>`).join("") || `<p class="ayuda">${fin?"Nada archivado todavía.":"Ningún proceso en esta etapa."}</p>`}
+      ${fin && c.items.length>5?`<button class="btn sm" id="ver-archivados">Ver los ${c.items.length} archivados</button>`:""}</section>`;
+  }).join("");
+  document.getElementById("ver-archivados")?.addEventListener("click",()=>{ STATE.filters.quick="Archivado"; STATE.modo="lista"; renderProcesos(); });
+  board.querySelectorAll(".kcard").forEach(c=>{
+    const id = Number(c.dataset.id);
+    c.addEventListener("click",()=> go("caso", id));
+    c.addEventListener("dragstart",(e)=>{ c.classList.add("dragging"); e.dataTransfer.setData("text/plain", String(id)); });
+    c.addEventListener("dragend",()=> c.classList.remove("dragging"));
+  });
+  board.querySelectorAll(".etapa").forEach(col=>{
+    if(!col.dataset.etapa) return;
+    col.addEventListener("dragover",(e)=>{ e.preventDefault(); col.classList.add("dragover"); });
+    col.addEventListener("dragleave",(e)=>{ if(!col.contains(e.relatedTarget)) col.classList.remove("dragover"); });
+    col.addEventListener("drop",(e)=>{
+      e.preventDefault(); col.classList.remove("dragover");
+      const p = STATE.processes.find(x=>x.id===Number(e.dataTransfer.getData("text/plain")));
+      if(p && p.estado!==col.dataset.etapa) openAvanzar(p.id, col.dataset.etapa); // confirma fecha y vencimiento antes de mover
+    });
+  });
+}
+
+/* ============================================================
+   8b. POR RESPONSABLE (solo administradores)
    ============================================================ */
 async function renderKanban(){
-  const tb = document.getElementById("kanban-toolbar");
+  const tb = document.getElementById("kanban-ayuda");
   const board = document.getElementById("kanban-board");
   const isAdmin = STATE.me && STATE.me.role === "admin";
 
   if(!isAdmin){
     tb.innerHTML = "";
-    board.innerHTML = `<div class="empty-hint">El tablero de asignación es solo para administradores. Aquí ves los procesos que te asignaron en la vista Tabla o Dashboard.</div>`;
+    board.innerHTML = `<div class="empty-hint">El tablero de asignación es solo para administradores. Aquí ves los procesos que te asignaron.</div>`;
     return;
   }
 
-  tb.innerHTML = `<div style="font-size:12.5px;color:var(--text-muted);">Arrastra una tarjeta a un usuario para asignarle ese proceso (reemplaza cualquier asignación anterior de esa tarjeta). Suéltala en "Sin asignar" para quitarle todos los responsables.</div>`;
-  board.innerHTML = `<div class="empty-hint">Cargando asignaciones...</div>`;
+  tb.textContent = 'Arrastra un proceso a una persona para asignárselo; reemplaza a quien lo tenía. En "Sin asignar" queda sin responsable.';
+  if(!board.children.length) board.innerHTML = `<div class="empty-hint">Cargando asignaciones...</div>`;
 
   const [{ data: profiles, error: perr }, { data: asigns, error: aerr }] = await Promise.all([
     sbClient.from("profiles").select("id,email,role").order("email"),
@@ -764,26 +945,22 @@ async function renderKanban(){
 
   board.innerHTML = "";
   columns.forEach(col=>{
-    const items = STATE.processes.filter(p=>{
+    const items = filteredProcesses(true).filter(p=> p.estado!=="Archivado").filter(p=>{
       const assignees = byProcess[p.id] || [];
       if(col.id==="__unassigned__") return assignees.length===0;
       return assignees[0] === col.id; // se muestra en la columna del primer responsable
     });
     const colEl = document.createElement("div");
     colEl.className="kcol"; colEl.dataset.col=col.id;
-    colEl.innerHTML = `<div class="kcol-head">${esc(col.label)}${col.role==="admin"?' <span class="badge tag" style="font-size:9px;">admin</span>':""}<span class="n">${items.length}</span></div>`;
+    colEl.innerHTML = `<div class="kcol-head">${esc(col.label)}${col.role==="admin"?' <span class="badge tag">admin</span>':""}<span class="n">${items.length}</span></div>`;
     items.forEach(p=>{
       const assignees = byProcess[p.id] || [];
       const c = document.createElement("div");
       c.className="kcard"; c.draggable=true; c.dataset.id=p.id;
-      const overdue = getOverdueTerms(p).length;
-      c.innerHTML = `
-        <div class="kc-top"><span class="rad">${esc(p.radicado||"(sin radicado)")}</span>${prioBadge(p.prioridad)}</div>
-        <div class="who">${esc(p.investigado||"Sin investigado")}</div>
-        <div class="kc-tags">${estadoBadge(p)}${overdue?`<span class="badge priority-alta">${overdue} vencido${overdue>1?'s':''}</span>`:""}${assignees.length>1?`<span class="badge tag">+${assignees.length-1} más</span>`:""}</div>`;
+      c.innerHTML = cardHTML(p)+`<div class="kc-etapa">${rutaMini(p)}${esc(etapaLabel(p))}${assignees.length>1?`, +${assignees.length-1} más`:""}</div>`;
       c.addEventListener("dragstart",()=>{ c.classList.add("dragging"); });
       c.addEventListener("dragend",()=>{ c.classList.remove("dragging"); });
-      c.addEventListener("click",(e)=>{ if(!c.classList.contains("dragging")) openProcessModal(p.id); });
+      c.addEventListener("click",(e)=>{ if(!c.classList.contains("dragging")) go("caso", p.id); });
       colEl.appendChild(c);
     });
     colEl.addEventListener("dragover",(e)=>{ e.preventDefault(); colEl.classList.add("dragover"); });
@@ -822,11 +999,7 @@ function prioBadge(pr){
   const cls = pr==="Alta"?"priority-alta":pr==="Media"?"priority-media":"priority-baja";
   return `<span class="badge ${cls}"><i class="pdot"></i>${esc(pr)}</span>`;
 }
-function estadoBadge(p){
-  const label = p.motivoArchivo ? `${p.estado} · ${p.motivoArchivo}` : (p.estado||"");
-  const cls = {"Indagación previa":"st-ind","Investigación disciplinaria":"st-inv","Pliego de cargos":"st-pliego","Archivado":"st-arch"}[p.estado] || "tag";
-  return `<span class="badge ${cls}">${esc(label)}</span>`;
-}
+function estadoBadge(p){ return `<span class="est">${rutaMini(p)}${esc(etapaLabel(p))}</span>`; }
 
 /* ============================================================
    9. TABLA
@@ -837,10 +1010,12 @@ const TABLE_COLS = [
   {key:"prioridad",lbl:"Prioridad"},
   {key:"fechaApertura",lbl:"Apertura"},{key:"fechaVencimiento",lbl:"Vencimiento"},
 ];
-function filteredProcesses(){
+// sinRapido: el tablero ya separa por etapa, así que ignora el filtro rápido de la lista.
+function filteredProcesses(sinRapido){
   const f = STATE.filters;
-  let arr = [...(f.mine ? scopedProcesses() : STATE.processes)];
-  if(f.quick==="__active__") arr = arr.filter(p=>p.estado!=="Archivado");
+  let arr = [...scopedProcesses()];
+  if(sinRapido){ /* sin filtro rápido */ }
+  else if(f.quick==="__active__") arr = arr.filter(p=>p.estado!=="Archivado");
   else if(f.quick==="__vencidos__") arr = arr.filter(p=>getOverdueTerms(p).length>0);
   else if(f.quick==="__vencen7__") arr = arr.filter(p=>getUpcomingTerms(p,7).length>0);
   else if(f.quick) arr = arr.filter(p=>p.estado===f.quick);
@@ -867,13 +1042,14 @@ function makeFilterChip(label, key, options){
   wrap.querySelector("button").addEventListener("click",(e)=>{ e.stopPropagation(); document.querySelectorAll(".chip-select .dd").forEach(d=>d!==wrap.querySelector(".dd")&&d.classList.remove("open")); wrap.querySelector(".dd").classList.toggle("open"); });
   wrap.querySelectorAll("input").forEach(inp=> inp.addEventListener("change",()=>{
     if(inp.checked) STATE.filters[key].add(inp.value); else STATE.filters[key].delete(inp.value);
-    renderTable();
+    renderProcesos();
   }));
   return wrap;
 }
 document.addEventListener("click",(e)=>{ if(e.target.closest && e.target.closest(".dd")) return; document.querySelectorAll(".chip-select .dd.open").forEach(d=>d.classList.remove("open")); });
 
-function renderTable(){
+function renderToolbar(){
+  const lista = STATE.modo==="lista";
   const tb = document.getElementById("table-toolbar");
   // La barra se reconstruye en cada cambio: se recuerda el cursor del buscador y el menú abierto.
   const act = document.activeElement;
@@ -881,47 +1057,47 @@ function renderTable(){
   const openIdx = [...tb.querySelectorAll(".dd")].findIndex(d=>d.classList.contains("open"));
   tb.innerHTML = "";
   const searchWrap = document.createElement("input");
-  searchWrap.type="text"; searchWrap.id="table-search"; searchWrap.placeholder="Filtrar en esta vista..."; searchWrap.setAttribute("aria-label","Filtrar en esta vista"); searchWrap.style.maxWidth="220px";
+  searchWrap.type="text"; searchWrap.id="table-search"; searchWrap.placeholder="Radicado, nombre o palabra"; searchWrap.setAttribute("aria-label","Buscar en procesos");
   searchWrap.value = STATE.search;
-  searchWrap.addEventListener("input",(e)=>{ STATE.search=e.target.value; renderTable(); });
+  searchWrap.addEventListener("input",(e)=>{ STATE.search=e.target.value; renderProcesos(); });
   tb.appendChild(searchWrap);
-  tb.appendChild(makeFilterChip("Estado","estado",ESTADOS));
+  if(lista) tb.appendChild(makeFilterChip("Estado","estado",ESTADOS));
   tb.appendChild(makeFilterChip("Año","anio",uniqYears()));
   tb.appendChild(makeFilterChip("Prioridad","prioridad",["Alta","Media","Baja"]));
   const f = STATE.filters;
-  if(f.quick || f.mine){ // el filtro rápido no se veía en ninguna parte y la tabla parecía incompleta
-    const names = {__active__:"Activos",__vencidos__:"Vencidos",__vencen7__:"Vencen en 7 días hábiles"};
-    const chip = document.createElement("button"); chip.className="quick-chip"; chip.title="Quitar este filtro";
-    chip.textContent = [f.quick && (names[f.quick]||f.quick), f.mine && "Mis procesos"].filter(Boolean).join(" · ")+" ✕";
-    chip.addEventListener("click",()=>{ f.quick=null; f.mine=false; renderTable(); });
-    tb.appendChild(chip);
+  if(lista){
+    const qs = document.createElement("select"); qs.className="quick"; qs.id="quick"; qs.setAttribute("aria-label","Qué procesos mostrar");
+    qs.innerHTML = [["__active__","Activos"],["__vencidos__","Con algo vencido"],["__vencen7__","Vencen en 7 días hábiles"],["Archivado","Archivados"],["","Todos"]].map(([v,l])=>`<option value="${v}" ${(f.quick||"")===v?"selected":""}>${l}</option>`).join("");
+    qs.addEventListener("change",()=>{ f.quick = qs.value||null; renderProcesos(); document.getElementById("quick").focus(); });
+    tb.insertBefore(qs, tb.children[1]);
   }
   const sortSel = document.createElement("select"); sortSel.className="only-mobile"; sortSel.setAttribute("aria-label","Ordenar por");
   sortSel.innerHTML = TABLE_COLS.map(c=>`<option value="${c.key}" ${STATE.sort.col===c.key?"selected":""}>Ordenar: ${c.lbl}</option>`).join("");
-  sortSel.addEventListener("change",()=>{ STATE.sort={col:sortSel.value,dir:1}; renderTable(); });
-  tb.appendChild(sortSel);
+  sortSel.addEventListener("change",()=>{ STATE.sort={col:sortSel.value,dir:1}; renderProcesos(); });
+  if(lista) tb.appendChild(sortSel);
   const grow = document.createElement("div"); grow.className="flexgrow"; tb.appendChild(grow);
   const colsBtn = document.createElement("div"); colsBtn.className="chip-select cols-chip";
   colsBtn.innerHTML = `<button>Columnas ▾</button><div class="dd">${TABLE_COLS.map(c=>`<label class="dd-item"><input type="checkbox" data-col="${c.key}" ${STATE.visibleCols[c.key]?"checked":""}> ${c.lbl}</label>`).join("")}</div>`;
   colsBtn.querySelector("button").addEventListener("click",(e)=>{e.stopPropagation(); colsBtn.querySelector(".dd").classList.toggle("open");});
-  colsBtn.querySelectorAll("input").forEach(inp=> inp.addEventListener("change",()=>{ STATE.visibleCols[inp.dataset.col]=inp.checked; renderTable(); }));
-  tb.appendChild(colsBtn);
+  colsBtn.querySelectorAll("input").forEach(inp=> inp.addEventListener("change",()=>{ STATE.visibleCols[inp.dataset.col]=inp.checked; renderProcesos(); }));
+  if(lista) tb.appendChild(colsBtn);
   const clearBtn = document.createElement("button"); clearBtn.className="btn sm"; clearBtn.textContent="Limpiar filtros";
-  clearBtn.addEventListener("click",()=>{ STATE.filters={estado:new Set(),anio:new Set(),prioridad:new Set(),quick:null}; STATE.search=""; renderTable(); });
-  if(f.quick||f.mine||f.estado.size||f.anio.size||f.prioridad.size||STATE.search) tb.appendChild(clearBtn);
+  clearBtn.addEventListener("click",()=>{ STATE.filters={estado:new Set(),anio:new Set(),prioridad:new Set(),quick:"__active__"}; STATE.search=""; renderProcesos(); });
+  if((lista && f.estado.size)||f.anio.size||f.prioridad.size||STATE.search) tb.appendChild(clearBtn);
   const exportBtn = document.createElement("button"); exportBtn.className="btn sm"; exportBtn.textContent="Exportar Excel (CSV)";
   exportBtn.addEventListener("click", exportTableCSV);
-  tb.appendChild(exportBtn);
+  if(lista) tb.appendChild(exportBtn);
   if(caret){ searchWrap.focus(); searchWrap.setSelectionRange(caret[0], caret[1]); }
   if(openIdx>=0){ const dd = tb.querySelectorAll(".dd")[openIdx]; if(dd) dd.classList.add("open"); }
-
+}
+function renderTable(){
   const cols = TABLE_COLS.filter(c=>STATE.visibleCols[c.key]);
   const head = document.getElementById("table-head");
   head.innerHTML = cols.map(c=>`<th data-col="${c.key}" aria-sort="${STATE.sort.col===c.key?(STATE.sort.dir===1?"ascending":"descending"):"none"}">${c.lbl}${STATE.sort.col===c.key?(STATE.sort.dir===1?" ↑":" ↓"):""}</th>`).join("");
   head.querySelectorAll("th").forEach(th=> th.addEventListener("click",()=>{
     const k = th.dataset.col;
     if(STATE.sort.col===k) STATE.sort.dir*=-1; else STATE.sort={col:k,dir:1};
-    renderTable();
+    renderProcesos();
     enhance(head);
     head.querySelector(`th[data-col="${k}"]`)?.focus({preventScroll:true});
   }));
@@ -938,9 +1114,9 @@ function renderTable(){
     else if(c.key==="prioridad") v = prioBadge(v);
     else v = esc(v||"");
     return `<td data-k="${c.key}">${v}</td>`;
-  }).join("")}</tr>`).join("") || `<tr><td colspan="${cols.length}" style="text-align:center;color:var(--text-muted);padding:30px;">Sin resultados. Crea un proceso o ajusta los filtros.</td></tr>`;
-  body.querySelectorAll("tr[data-id]").forEach(tr=> tr.addEventListener("click",()=> openProcessModal(Number(tr.dataset.id))));
-  document.getElementById("view-sub").textContent = rows.length + " proceso(s)";
+  }).join("")}</tr>`).join("") || `<tr><td colspan="${cols.length}" style="text-align:center;color:var(--text-muted);padding:30px;">Ningún proceso coincide. Cambia los filtros o crea uno nuevo.</td></tr>`;
+  body.querySelectorAll("tr[data-id]").forEach(tr=> tr.addEventListener("click",()=> go("caso", Number(tr.dataset.id))));
+  document.getElementById("lista-n").textContent = rows.length===1 ? "1 proceso" : `${rows.length} procesos`;
 }
 function exportTableCSV(){
   const cols = TABLE_COLS.filter(c=>STATE.visibleCols[c.key]);
@@ -970,10 +1146,11 @@ document.getElementById("cal-today").addEventListener("click",()=>{ STATE.calDat
 async function renderCalendar(){
   const d = STATE.calDate; const y=d.getFullYear(), m=d.getMonth();
   document.getElementById("cal-label").textContent = d.toLocaleDateString("es-CO",{month:"long",year:"numeric"});
-  const acts = await DB.all("actuaciones");
+  const ps = scopedProcesses(), ids = new Set(ps.map(p=>p.id));
+  const acts = STATE.acts.filter(a=>ids.has(a.processId));
   const evByDay = {};
-  acts.forEach(a=>{ if(!a.fecha) return; const lbl=(a.hora?a.hora+" · ":"")+(a.titulo||a.descripcion||"Actuación"); (evByDay[a.fecha]=evByDay[a.fecha]||[]).push({type:"act",label:lbl, pid:a.processId}); });
-  STATE.processes.forEach(p=> getAllTerms(p).forEach(t=>{ if(!t.cumplido && t.fechaVence){ (evByDay[t.fechaVence]=evByDay[t.fechaVence]||[]).push({type:t.fechaVence<=todayStr()?"due":"soon",label:`${t.nombre} — ${p.radicado||"sin radicado"}`, pid:p.id}); } }));
+  acts.forEach(a=>{ if(!a.fecha) return; const lbl=(a.hora?a.hora+" · ":"")+(a.titulo||a.descripcion||"Actuación"); (evByDay[a.fecha]=evByDay[a.fecha]||[]).push({type:"act",label:lbl, pid:a.processId, ok:a.completado}); });
+  ps.forEach(p=> getAllTerms(p).forEach(t=>{ if(!t.cumplido && t.fechaVence){ (evByDay[t.fechaVence]=evByDay[t.fechaVence]||[]).push({type:t.fechaVence<=todayStr()?"due":"soon",label:`${t.nombre} — ${p.radicado||"sin radicado"}`, pid:p.id}); } }));
   const first = new Date(y,m,1); const startWd = first.getDay(); const daysInMonth = new Date(y,m+1,0).getDate();
   const prevDays = new Date(y,m,0).getDate();
   let html = "";
@@ -982,29 +1159,30 @@ async function renderCalendar(){
   for(let day=1; day<=daysInMonth; day++){
     const key = ymd(new Date(y,m,day));
     const isToday = key===todayStr();
-    const evs = (evByDay[key]||[]).slice(0,3);
-    html += `<div class="cal-cell ${isToday?'today':''}"><div class="dnum">${day}</div>${evs.map(e=>`<div class="cal-evt ${e.type}" data-pid="${e.pid}" title="${esc(e.label)}">${esc(e.label)}</div>`).join("")}${(evByDay[key]||[]).length>3?`<div style="font-size:10px;color:var(--text-muted);">+${(evByDay[key]||[]).length-3} más</div>`:""}</div>`;
+    const evs = evByDay[key]||[], habil = isBusinessDay(new Date(y,m,day));
+    html += `<div class="cal-cell ${isToday?'today':''} ${habil?'':'nohabil'}" data-dia="${key}" title="${habil?"Agregar evento este día":"Día no hábil"}"><div class="dnum">${day}</div>${evs.map(e=>`<div class="cal-evt ${e.type} ${e.ok?"hecho":""}" data-pid="${e.pid}" title="${esc(e.label)}">${esc(e.label)}</div>`).join("")}</div>`;
   }
   const total = startWd+daysInMonth; const rem = (7-(total%7))%7;
   for(let i=1;i<=rem;i++) html += `<div class="cal-cell other"><div class="dnum">${i}</div></div>`;
   const grid = document.getElementById("cal-grid"); grid.innerHTML = html;
+  grid.querySelectorAll("[data-dia]").forEach(c=> c.addEventListener("click",()=> openCalendarEventForm(c.dataset.dia)));
   // En el celular las celdas solo muestran marcas; el detalle va en esta lista.
   const mes = ymd(first).slice(0,7);
   const agenda = document.getElementById("cal-agenda");
   agenda.innerHTML = Object.keys(evByDay).filter(k=>k.startsWith(mes)).sort().map(k=> evByDay[k].map(e=>`
     <div class="alert-row" data-pid="${e.pid}"><span class="ag-day">${Number(k.slice(8))}</span><div class="txt"><div class="cal-evt ${e.type}">${esc(e.label)}</div></div></div>`).join("")).join("")
     || `<div class="empty-hint">No hay eventos este mes.</div>`;
-  document.getElementById("view-calendar").querySelectorAll("[data-pid]").forEach(el=> el.addEventListener("click",(e)=>{ e.stopPropagation(); openProcessModal(Number(el.dataset.pid)); }));
+  document.getElementById("view-calendario").querySelectorAll("[data-pid]").forEach(el=> el.addEventListener("click",(e)=>{ e.stopPropagation(); go("caso", Number(el.dataset.pid)); }));
 }
 
-function openCalendarEventForm(){
-  if(!STATE.processes.length){ toast("Primero crea al menos un proceso para poder vincular el evento","err"); return; }
-  const options = [...STATE.processes].sort((a,b)=>(a.radicado||"").localeCompare(b.radicado||"")).map(p=>`<option value="${p.id}">${esc(p.radicado||"(sin radicado)")} — ${esc(p.investigado||"")}</option>`).join("");
+function openCalendarEventForm(dia){
+  if(!STATE.processes.some(p=>p.estado!=="Archivado")){ toast("Primero crea al menos un proceso activo para poder vincular el evento","err"); return; }
+  const options = STATE.processes.filter(p=>p.estado!=="Archivado").sort((a,b)=>(a.radicado||"").localeCompare(b.radicado||"")).map(p=>`<option value="${p.id}">${esc(p.radicado||"(sin radicado)")} — ${esc(p.investigado||"")}</option>`).join("");
   const overlay = smallModal("Nuevo evento de calendario", `
     <div class="field"><label class="field-label">Proceso (radicado)</label><select id="ce-proceso">${options}</select></div>
     <div class="field"><label class="field-label">Título del evento</label><input type="text" id="ce-titulo" placeholder="Ej: Audiencia de descargos / Declaración"></div>
     <div class="grid2">
-      <div class="field"><label class="field-label">Fecha</label><input type="date" id="ce-fecha" value="${todayStr()}"></div>
+      <div class="field"><label class="field-label">Fecha</label><input type="date" id="ce-fecha" value="${typeof dia==="string"?dia:todayStr()}"></div>
       <div class="field"><label class="field-label">Hora (opcional)</label><input type="time" id="ce-hora"></div>
     </div>
     <div class="field"><label class="field-label">Responsable</label><input type="text" id="ce-responsable"></div>
@@ -1025,8 +1203,7 @@ function openCalendarEventForm(){
     await refreshAll();
   });
 }
-document.getElementById("cal-add-event").addEventListener("click", openCalendarEventForm);
-document.getElementById("btn-dash-add-event").addEventListener("click", openCalendarEventForm);
+document.getElementById("cal-add-event").addEventListener("click", ()=> openCalendarEventForm());
 
 /* ============================================================
    11. ESTADÍSTICAS
@@ -1077,12 +1254,9 @@ async function renderStats(){
     {lbl:"Vencen en 7 días hábiles", val:proximos},
     {lbl:"Archivados", val:archivados.length},
   ];
-  document.getElementById("stat-kpi-row").innerHTML = kpis.map(k=>`<div class="card kpi"><div class="lbl">${esc(k.lbl)}</div><div class="val">${k.val}</div></div>`).join("");
+  document.getElementById("stat-kpi-row").innerHTML = kpis.map(k=>`<div><dt>${esc(k.lbl)}</dt><dd class="val">${k.val}</dd></div>`).join("");
 
   document.getElementById("stat-resumen").innerHTML = `
-    Total histórico: <b>${ps.length}</b> procesos.<br>
-    Activos: <b>${ps.length-archivados.length}</b> · Archivados: <b>${archivados.length}</b>.<br>
-    Con términos vencidos ahora mismo: <b>${vencidos}</b> · Por vencer en 7 días hábiles: <b>${proximos}</b>.<br>
     Tiempo promedio estimado hasta archivo: <b>${avgDays}</b>.`;
 
   // Carga de trabajo por usuario (solo admin, porque solo el admin puede ver
@@ -1122,34 +1296,33 @@ document.addEventListener("keydown",(e)=>{
     if(paletteOverlay.classList.contains("open")) return closePalette();
     const small = [...document.querySelectorAll(".small-modal-overlay")].pop();
     if(small){ if(!small.dataset.locked) small.remove(); return; }
-    if(globalTasksOverlay.classList.contains("open")) return closeGlobalTasks();
     if(docViewerOverlay.classList.contains("open")) return closeDocViewer();
     closeModal();
   }
 });
+paletteInput.addEventListener("keydown",(e)=>{ if(e.key==="Enter") document.querySelector("#palette-results .pal-item")?.click(); });
 paletteInput.addEventListener("input", ()=> renderPaletteResults(paletteInput.value));
 function renderPaletteResults(q){
   q = q.toLowerCase();
   const res = STATE.processes.filter(p=> !q || [p.radicado,p.investigado,p.quejoso,p.resumen,p.observaciones].some(v=>(v||"").toLowerCase().includes(q))).slice(0,20);
   const el = document.getElementById("palette-results");
-  el.innerHTML = res.length? res.map(p=>`<div class="pal-item" data-id="${p.id}"><span class="dot-ind ${getOverdueTerms(p).length?'red':'green'}"></span><div><div class="t1">${esc(p.radicado||"(sin radicado)")} · ${esc(p.investigado||"")}</div><div class="t2">${esc(p.estado||"")}</div></div></div>`).join("") : `<div class="empty-hint">Sin coincidencias.</div>`;
-  el.querySelectorAll(".pal-item").forEach(it=> it.addEventListener("click",()=>{ closePalette(); openProcessModal(Number(it.dataset.id)); }));
+  el.innerHTML = res.length? res.map(p=>`<div class="pal-item" data-id="${p.id}"><div><b>${esc(p.radicado||"(sin radicado)")}</b><span>${esc(p.investigado||"")}</span></div>${estadoBadge(p)}</div>`).join("") : `<div class="empty-hint">Sin coincidencias.</div>`;
+  el.querySelectorAll(".pal-item").forEach(it=> it.addEventListener("click",()=>{ closePalette(); go("caso", Number(it.dataset.id)); }));
 }
 
 /* ============================================================
-   13. MODAL DE PROCESO (crear / ver / editar)
+   13. PÁGINA DEL PROCESO
    ============================================================ */
 const modalOverlay = document.getElementById("modal-overlay");
 const modalEl = document.getElementById("process-modal");
 let modalReturnFocus = null;
 function closeModal(){
-  const wasOpen = modalOverlay.classList.contains("open");
-  modalOverlay.classList.remove("open"); modalEl.innerHTML=""; STATE.currentProcessId=null;
-  if(wasOpen && modalReturnFocus && modalReturnFocus.isConnected) modalReturnFocus.focus({preventScroll:true});
+  if(!modalOverlay.classList.contains("open")) return;
+  modalOverlay.classList.remove("open"); modalEl.innerHTML="";
+  if(modalReturnFocus && modalReturnFocus.isConnected) modalReturnFocus.focus({preventScroll:true});
   modalReturnFocus = null;
 }
-modalOverlay.addEventListener("click",(e)=>{ if(e.target===modalOverlay) closeModal(); });
-document.getElementById("btn-new-process").addEventListener("click", ()=> openProcessModal(null));
+document.getElementById("btn-new-process").addEventListener("click", ()=> openProcessForm(null));
 
 function emptyProcess(){
   return { radicado:"", investigado:"", quejoso:"", quejosoTipo:"Quejoso",
@@ -1157,145 +1330,142 @@ function emptyProcess(){
     resumen:"", observaciones:"", prioridad:"Media", terminos:[], favorito:false,
     creadoEn:new Date().toISOString(), actualizadoEn:new Date().toISOString() };
 }
-
-async function openProcessModal(id){
-  STATE.currentProcessId = id;
-  STATE.currentTab = "resumen";
-  STATE.resumenEditMode = false;
+function openProcessForm(id){
   const p = id ? STATE.processes.find(x=>x.id===id) : emptyProcess();
-  if(!p){ STATE.currentProcessId = null; toast("Ese proceso ya no existe o no tienes acceso","err"); return; }
-  if(!modalOverlay.classList.contains("open")) modalReturnFocus = document.activeElement;
-  await renderProcessModal(p, id);
-  modalOverlay.classList.add("open");
-  modalEl.focus({preventScroll:true});
-}
-
-async function renderProcessModal(p, id){
-  const isNew = !id;
-  const isAdmin = STATE.me && STATE.me.role === "admin";
-  modalEl.classList.toggle("fullscreen", !isNew);
-  modalOverlay.classList.toggle("fullscreen-mode", !isNew);
-  modalEl.innerHTML = `
-    <div class="modal-head">
-      <h2>${isNew? "Nuevo proceso" : (esc(p.radicado)||"Proceso sin radicado")}</h2>
-      ${!isNew?`${estadoBadge(p)}${prioBadge(p.prioridad)}`:""}
-      <div class="spacer" style="flex:1"></div>
-      ${!isNew?`<button class="btn sm ghost" id="btn-edit-process" title="Editar este proceso">✎ Editar</button>`:""}
-      ${!isNew?`<button class="btn sm ghost" id="btn-share-process" title="Compartir con clave">🔗 Compartir</button>`:""}
-      ${(!isNew && isAdmin)?`<button class="btn sm danger" id="btn-delete-process">Eliminar</button>`:""}
-      <button class="btn sm ghost close-x" id="btn-close-modal" aria-label="Cerrar">✕</button>
-    </div>
-    ${!isNew?`<div class="tabs" id="modal-tabs">
-      <div class="tab active" data-tab="resumen">Resumen</div>
-      <div class="tab" data-tab="actuaciones">Actuaciones</div>
-      <div class="tab" data-tab="documentos">Documentos</div>
-      <div class="tab" data-tab="personas">Personas</div>
-      <div class="tab" data-tab="terminos">Términos</div>
-      <div class="tab" data-tab="tareas">Tareas</div>
-      <div class="tab" data-tab="notas">Notas</div>
-      <div class="tab" data-tab="acceso">Acceso</div>
-      <div class="tab" data-tab="historial">Historial</div>
-    </div>`:""}
-    <div class="modal-body" id="modal-body"></div>`;
+  if(!p) return;
+  modalReturnFocus = document.activeElement;
+  modalEl.innerHTML = `<div class="modal-head"><h2>${id?`Editar ${esc(p.radicado||"proceso")}`:"Nuevo proceso"}</h2><button class="btn sm ghost close-x" id="btn-close-modal" aria-label="Cerrar">✕</button></div>
+    <div class="modal-body">${resumenFormHTML(p, !id)}</div>`;
   document.getElementById("btn-close-modal").addEventListener("click", closeModal);
-  if(!isNew){
-    document.getElementById("btn-delete-process")?.addEventListener("click", ()=>deleteProcess(id));
-    document.getElementById("btn-edit-process").addEventListener("click", ()=>{
-      STATE.currentTab = "resumen";
-      STATE.resumenEditMode = true;
-      modalEl.querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));
-      modalEl.querySelector('.tab[data-tab="resumen"]').classList.add("active");
-      markSelectedTab();
-      renderTabBody(p, id);
-    });
-    document.getElementById("btn-share-process").addEventListener("click", ()=> openShareDialog(id));
-    modalEl.querySelectorAll(".tab").forEach(t=> t.addEventListener("click",()=>{
-      modalEl.querySelectorAll(".tab").forEach(x=>x.classList.remove("active")); t.classList.add("active");
-      markSelectedTab();
-      STATE.currentTab = t.dataset.tab; renderTabBody(p, id);
-    }));
-  }
-  renderTabBody(p, id);
-}
-
-async function renderTabBody(p, id){
-  // Usar siempre la versión más reciente: "p" es la de cuando se abrió la ventana.
-  if(id) p = STATE.processes.find(x=>x.id===id) || p;
-  const body = document.getElementById("modal-body");
-  const isNew = !id;
-  if(isNew){ body.innerHTML = resumenFormHTML(p); bindResumenForm(p, id); return; }
-  if(STATE.currentTab==="resumen"){
-    if(STATE.resumenEditMode){ body.innerHTML = resumenFormHTML(p); bindResumenForm(p, id); }
-    else { body.innerHTML = resumenViewHTML(p); }
-    return;
-  }
-  if(STATE.currentTab==="actuaciones"){ body.innerHTML = `<div id="tl-wrap"></div>`; await renderActuacionesTab(id); return; }
-  if(STATE.currentTab==="documentos"){ body.innerHTML = `<div id="doc-wrap"></div>`; await renderDocumentosTab(id); return; }
-  if(STATE.currentTab==="personas"){ body.innerHTML = `<div id="per-wrap"></div>`; await renderPersonasTab(id); return; }
-  if(STATE.currentTab==="terminos"){ body.innerHTML = `<div id="term-wrap"></div>`; renderTerminosTab(p, id); return; }
-  if(STATE.currentTab==="tareas"){ body.innerHTML = `<div id="tareas-wrap"></div>`; await renderTareasTab(id); return; }
-  if(STATE.currentTab==="notas"){ body.innerHTML = `<div id="notas-wrap"></div>`; await renderNotasTab(id); return; }
-  if(STATE.currentTab==="acceso"){ body.innerHTML = `<div id="acceso-wrap"></div>`; await renderAccesoTab(id); return; }
-  if(STATE.currentTab==="historial"){ body.innerHTML = `<div id="hist-wrap"></div>`; await renderHistorialTab(id); return; }
+  bindResumenForm(p, id);
+  modalOverlay.classList.add("open");
+  document.getElementById("f-radicado").focus({preventScroll:true});
 }
 
 function fieldView(label, value){
   const has = value !== undefined && value !== null && String(value).trim() !== "";
-  return `<div class="view-field"><div class="vl">${esc(label)}</div><div class="vv ${has?"":"empty"}">${has? esc(value) : "— sin dato —"}</div></div>`;
+  return `<div class="view-field"><dt>${esc(label)}</dt><dd class="${has?"":"empty"}">${has? esc(value) : "Sin dato"}</dd></div>`;
 }
-function timelineHTML(p){
-  const idxActual = FECHAS_FLUJO.findIndex(f=>ESTADO_A_FECHA[p.estado]===f.key);
-  const dias = (a,b)=> Math.round((new Date(b+"T00:00:00")-new Date(a+"T00:00:00"))/86400000);
-  let prevFecha = null;
-  const steps = FECHAS_FLUJO.map((f,i)=>{
-    const fecha = p[f.key];
-    const cls = fecha ? (i===idxActual?"current":"done") : (i===idxActual?"current":"pending");
-    let gap = "";
-    if(fecha && prevFecha){ const d = dias(prevFecha,fecha); gap = `<div class="tlv-gap">${d>=0?"+":""}${d} d</div>`; }
-    if(fecha) prevFecha = fecha;
-    const icon = fecha ? "✓" : (i===idxActual ? "●" : String(i+1));
-    return `<div class="tlv-step ${cls}">
-      <div class="tlv-dot">${icon}</div>
-      <div class="tlv-label">${esc(f.label.replace("Fecha de ","").replace(/^./,c=>c.toUpperCase()))}</div>
-      <div class="tlv-date">${fecha? esc(fmtDate(fecha)) : "Pendiente"}</div>
-      ${gap}
-    </div>`;
-  }).join("");
-
-  // Barra de plazo: apertura → vencimiento, con marcador de hoy
-  let plazo = "";
-  if(p.fechaApertura && p.fechaVencimiento){
-    const t0 = new Date(p.fechaApertura+"T00:00:00").getTime(), t1 = new Date(p.fechaVencimiento+"T00:00:00").getTime();
-    const pct = Math.max(0, Math.min(100, ((Date.now()-t0)/Math.max(1,t1-t0))*100));
-    const cerrado = p.estado==="Archivado";
-    const vencido = !cerrado && p.fechaVencimiento < todayStr();
-    const info = plazoInfo(p.fechaVencimiento);
-    const tono = cerrado?"ok":vencido?"bad":(info.kind?"warn":"ok");
-    const txt = cerrado ? "Proceso archivado" : info.txt;
-    plazo = `<div class="tlv-plazo ${tono}">
-      <div class="tlv-plazo-head"><span>Plazo del proceso</span><b>${txt}</b></div>
-      <div class="tlv-bar"><div class="tlv-fill" style="width:${cerrado?100:pct}%"></div>${cerrado?"":`<div class="tlv-today" style="left:${pct}%"><span style="transform:translateX(-${pct}%)">Hoy</span></div>`}</div>
-      <div class="tlv-plazo-ends"><span>${esc(fmtDate(p.fechaApertura))}</span><span>${esc(fmtDate(p.fechaVencimiento))}</span></div>
-    </div>`;
+function renderCaso(){
+  const id = STATE.currentProcessId, root = document.getElementById("view-caso");
+  const p = STATE.processes.find(x=>x.id===id);
+  if(!p){ root.innerHTML = `<div class="vacio"><b>No encontramos este proceso</b><p>Fue eliminado o no tienes acceso.</p><button class="btn primary" id="caso-volver">Ver procesos</button></div>`; document.getElementById("caso-volver").addEventListener("click",()=>go("procesos")); return; }
+  document.title = `${p.radicado||"Proceso"} | OCID Procesos`;
+  const isAdmin = STATE.me && STATE.me.role==="admin";
+  if(root.dataset.id!==String(id) || !document.getElementById("caso-cab")){
+    root.dataset.id = id;
+    root.innerHTML = `
+      <button class="volver" id="caso-volver">← Procesos</button>
+      <header id="caso-cab"></header>
+      <div class="segs" role="group" aria-label="Secciones del proceso"><button data-seg="hacer" aria-pressed="true">Por hacer</button><button data-seg="exp" aria-pressed="false">Expediente</button><button data-seg="hist" aria-pressed="false">Acceso e historial</button></div>
+      <div class="caso" id="caso-cuerpo" data-seg="hacer">
+        <div class="caso-main">
+          <section data-s="hacer" id="caso-hacer"></section>
+          <section data-s="hacer"><h2>Notas</h2><div id="notas-wrap"></div></section>
+          <section data-s="hist"><h2>Historial</h2><div id="hist-wrap"></div></section>
+        </div>
+        <aside class="caso-lado">
+          <section data-s="exp" id="caso-datos"></section>
+          <section data-s="exp"><h2>Documentos</h2><div id="doc-wrap"></div></section>
+          <section data-s="exp"><h2>Personas</h2><div id="per-wrap"></div></section>
+          <section data-s="hist"><h2>Responsables</h2><div id="acceso-wrap"></div></section>
+          ${isAdmin?`<section data-s="hist"><button class="btn danger" id="btn-delete-process">Eliminar proceso</button></section>`:""}
+        </aside>
+      </div>`;
+    document.getElementById("caso-volver").addEventListener("click",()=> go("procesos"));
+    document.getElementById("btn-delete-process")?.addEventListener("click",()=> deleteProcess(id));
+    root.querySelectorAll(".segs button").forEach(b=> b.addEventListener("click",()=>{
+      document.getElementById("caso-cuerpo").dataset.seg = b.dataset.seg;
+      root.querySelectorAll(".segs button").forEach(x=> x.setAttribute("aria-pressed", String(x===b)));
+    }));
   }
-  return `<div class="tlv">${plazo}<div class="tlv-track">${steps}</div></div>`;
+  const abierto = p.estado!=="Archivado";
+  const plazo = !abierto ? `<p><b>Archivado</b>${p.fechaArchivo?` el ${fmtDate(p.fechaArchivo)}`:""}${p.motivoArchivo?`, por ${esc(p.motivoArchivo.toLowerCase())}`:""}.</p>`
+    : p.fechaVencimiento ? `<p class="plazo ${plazoInfo(p.fechaVencimiento).kind}"><b>${plazoInfo(p.fechaVencimiento).txt}</b><span>Vence el ${fmtDate(p.fechaVencimiento)}</span></p>`
+    : `<p class="plazo yellow"><b>Sin fecha de vencimiento</b><span>No habrá alertas de este plazo</span></p>`;
+  document.getElementById("caso-cab").innerHTML = `
+    <div class="caso-tit"><div><h1>${esc(p.radicado||"(sin radicado)")}</h1><p>${esc(p.investigado||"Sin investigado")}</p></div>
+      <div class="caso-acc"><button class="btn" id="btn-edit-process">Editar datos</button><button class="btn" id="btn-share-process">Compartir</button></div></div>
+    ${etapaIdx(p)<0?`<p class="aviso">Estado actual: ${esc(etapaLabel(p))}.</p>`:""}
+    ${rutaGrande(p)}
+    <div class="caso-paso">${plazo}<div>${abierto?`<button class="btn" id="caso-fecha">${p.fechaVencimiento?"Cambiar fecha":"Poner fecha"}</button>`:""}<button class="btn primary" id="caso-avanzar">${abierto?"Avanzar etapa":"Reabrir proceso"}</button></div></div>`;
+  document.getElementById("btn-edit-process").addEventListener("click",()=> openProcessForm(id));
+  document.getElementById("btn-share-process").addEventListener("click",()=> openShareDialog(id));
+  document.getElementById("caso-fecha")?.addEventListener("click",()=> openVencimiento(id));
+  document.getElementById("caso-avanzar").addEventListener("click",()=> openAvanzar(id));
+  document.getElementById("caso-datos").innerHTML = `<h2>Datos</h2><dl>
+    ${fieldView(p.quejosoTipo==="Informante"?"Informante":"Quejoso", p.quejoso)}
+    ${fieldView("Prioridad", p.prioridad)}
+    ${fieldView("Informe", p.fechaInforme && fmtDate(p.fechaInforme))}
+    ${fieldView("Apertura", p.fechaApertura && fmtDate(p.fechaApertura))}
+    <div class="ancho">${fieldView("Resumen", p.resumen)}${fieldView("Observaciones", p.observaciones)}</div></dl>`;
+  renderHacer(p, id);
+  if(!notaSinGuardar()) renderNotasTab(id); // si alguien está escribiendo una nota, no se toca
+  renderDocumentosTab(id); renderPersonasTab(id); renderAccesoTab(id); renderHistorialTab(id);
 }
 
-function resumenViewHTML(p){
-  return `
-    ${timelineHTML(p)}
-    <div class="grid2" style="margin-top:18px;">
-      ${fieldView("Radicado", p.radicado)}
-      ${fieldView("Investigado", p.investigado)}
-      ${fieldView(p.quejosoTipo==="Informante"?"Informante":"Quejoso", p.quejoso)}
-      ${fieldView("Prioridad", p.prioridad)}
-    </div>
-    ${fieldView("Resumen del proceso", p.resumen)}
-    ${fieldView("Observaciones", p.observaciones)}
-    <div style="margin-top:14px;font-size:11.5px;color:var(--text-muted);">Última actualización: ${p.actualizadoEn? new Date(p.actualizadoEn).toLocaleString("es-CO") : "—"}</div>`;
+/* ---- Por hacer: tareas, actuaciones y términos del proceso ---- */
+function renderHacer(p, id){
+  const el = document.getElementById("caso-hacer");
+  const prev = document.getElementById("tarea-nueva");
+  const texto = prev ? prev.value : "", foco = document.activeElement===prev;
+  const items = ordenar([
+    ...(p.terminos||[]).map(t=>({ tipo:"termino", p, t, fecha:t.fechaVence, titulo:t.nombre, ok:!!t.cumplido })),
+    ...STATE.acts.filter(a=>a.processId===id).map(a=>({ tipo:"actuacion", p, a, fecha:a.fecha, hora:a.hora||"", titulo:a.titulo||a.descripcion||"Actuación", ok:!!a.completado })),
+    ...STATE.tareas.filter(t=>t.processId===id).map(t=>({ tipo:"tarea", p, tarea:t, fecha:null, titulo:t.titulo, ok:!!t.hecha })),
+  ]);
+  const idx = items.map((it,i)=>[it,i]), pend = idx.filter(([it])=>!it.ok), hechos = idx.filter(([it])=>it.ok).reverse();
+  const abierto = el.querySelector("details")?.open;
+  el.innerHTML = `<div class="sec-cab"><h2>Por hacer <span class="cnt">${pend.length}</span></h2><div><button class="btn sm" id="btn-add-act">+ Actuación</button><button class="btn sm" id="btn-add-term">+ Término</button></div></div>
+    <form class="tarea-add" id="tarea-form"><input type="text" id="tarea-nueva" aria-label="Nueva tarea" placeholder="Escribe una tarea y presiona Enter"><button class="btn" id="btn-add-tarea">Agregar</button></form>
+    ${pend.length?`<ul class="items">${pend.map(([it,i])=>itemHTML(it,i,true)).join("")}</ul>`:`<p class="ayuda">Nada pendiente en este proceso.</p>`}
+    ${hechos.length?`<details ${abierto?"open":""}><summary>Hechos <span class="cnt">${hechos.length}</span></summary><ul class="items hechos">${hechos.map(([it,i])=>`<li class="item">${fechaBloque(it.fecha)}<div class="item-main"><b>${esc(it.titulo)}</b><span>${TIPO[it.tipo]}</span></div><span class="item-acc"><button class="btn sm ghost" data-reabrir="${i}">Volver a pendiente</button><button class="btn sm ghost" data-borrar="${i}" aria-label="Eliminar ${esc(it.titulo)}">✕</button></span></li>`).join("")}</ul></details>`:""}`;
+  bindItems(el, items);
+  const inp = document.getElementById("tarea-nueva"); inp.value = texto; if(foco) inp.focus({preventScroll:true});
+  document.getElementById("btn-add-act").addEventListener("click",()=> openActuacionForm(id));
+  document.getElementById("btn-add-term").addEventListener("click",()=> openTerminoForm(id));
+  document.getElementById("tarea-form").addEventListener("submit", async (e)=>{
+    e.preventDefault();
+    const titulo = inp.value.trim(); if(!titulo) return;
+    inp.value = "";
+    try{ await DB.add("tareas", { processId:id, titulo, hecha:false, creadoEn:new Date().toISOString() }); }
+    catch(err){ inp.value = titulo; throw err; }
+    await logHistorial(id, `Tarea agregada: ${titulo}`);
+    await refreshAll();
+  });
+}
+function openTerminoForm(id){
+  const ov = smallModal("Nuevo término", `
+    <div class="chips">${TERM_PLANTILLAS.map(t=>`<button type="button" class="btn sm" data-dias="${t.dias}" data-nm="${t.nombre}">${t.nombre}, ${t.dias} días</button>`).join("")}</div>
+    <div class="field"><label class="field-label">Nombre</label><input type="text" id="t-nombre" placeholder="Ej: Descargos"></div>
+    <div class="grid2"><div class="field"><label class="field-label">Empieza a contar después del</label><input type="date" id="t-inicio" value="${todayStr()}"></div>
+    <div class="field"><label class="field-label">Días hábiles</label><input type="number" id="t-dias" value="10" min="1"></div></div>
+    <p class="resultado" id="t-resultado" aria-live="polite"></p>
+    <p class="ayuda">Se descuentan fines de semana y festivos de Colombia.</p>
+    <div class="acciones"><button class="btn" id="t-cancel">Cancelar</button><button class="btn primary" id="t-add">Agregar término</button></div>`);
+  const $ = s=> ov.querySelector(s);
+  const vence = ()=>{ const d = Number($("#t-dias").value||0), s = $("#t-inicio").value; return s && d>0 ? ymd(addBusinessDays(new Date(s+"T00:00:00"), d)) : null; };
+  const recalc = ()=>{ const v = vence(); $("#t-resultado").textContent = v ? `Vence el ${fmtDate(v)}` : "Completa la fecha y los días"; };
+  $("#t-dias").addEventListener("input", recalc); $("#t-inicio").addEventListener("input", recalc); recalc();
+  ov.querySelectorAll("[data-dias]").forEach(b=> b.addEventListener("click",()=>{ $("#t-dias").value = b.dataset.dias; $("#t-nombre").value = b.dataset.nm; recalc(); }));
+  $("#t-cancel").addEventListener("click",()=>ov.remove());
+  $("#t-add").addEventListener("click", async ()=>{
+    const v = vence(), nombre = $("#t-nombre").value.trim() || "Término";
+    if(!v){ toast("Completa la fecha de inicio y los días","err"); return; }
+    $("#t-add").disabled = true;
+    try{
+      await saveTerminos(id, ts=>{ ts.push({ nombre, fechaInicio:$("#t-inicio").value, dias:Number($("#t-dias").value), fechaVence:v, cumplido:false }); }, `Término agregado: ${nombre} (vence ${fmtDate(v)})`);
+      ov.remove(); toast("Término agregado","ok"); await refreshAll();
+    }catch(err){ $("#t-add").disabled = false; throw err; }
+  });
+}
+function openAsignar(id){
+  const p = STATE.processes.find(x=>x.id===id);
+  const ov = smallModal(`${p?p.radicado:"Proceso"}: responsables`, `<div id="asignar-body"></div>`);
+  renderAccesoTab(id, ov.querySelector("#asignar-body"));
 }
 
-function resumenFormHTML(p){
+function resumenFormHTML(p, isNew){
   return `
     <div class="grid2">
       <div class="field"><label class="field-label">Radicado</label><input type="text" id="f-radicado" value="${esc(p.radicado)}"></div>
@@ -1307,48 +1477,39 @@ function resumenFormHTML(p){
             <option value="Quejoso" ${p.quejosoTipo!=="Informante"?"selected":""}>Quejoso</option>
             <option value="Informante" ${p.quejosoTipo==="Informante"?"selected":""}>Informante</option>
           </select>
-          <input type="text" id="f-quejoso" value="${esc(p.quejoso)}" placeholder="Nombre">
+          <input type="text" id="f-quejoso" aria-label="Nombre del quejoso o informante" value="${esc(p.quejoso)}" placeholder="Nombre">
         </div>
       </div>
       <div class="field"><label class="field-label">Fecha de apertura</label><input type="date" id="f-fechaApertura" value="${p.fechaApertura||""}"></div>
       <div class="field">
         <label class="field-label">Fecha de vencimiento</label>
-        <div style="display:flex;gap:6px;align-items:center;">
-          <input type="date" id="f-fechaVencimiento" value="${p.fechaVencimiento||""}" style="flex:1;">
+        <div class="fila">
+          <input type="date" id="f-fechaVencimiento" value="${p.fechaVencimiento||""}">
           <button type="button" class="btn sm" id="f-venc-3m" title="Sumar 3 meses desde la fecha de apertura (o desde hoy si no hay apertura)">+3 meses</button>
           <button type="button" class="btn sm" id="f-venc-6m" title="Sumar 6 meses desde la fecha de apertura (o desde hoy si no hay apertura)">+6 meses</button>
         </div>
       </div>
+      <div class="field"><label class="field-label">Prioridad</label><select id="f-prioridad">${["Alta","Media","Baja"].map(x=>`<option ${p.prioridad===x?"selected":""}>${x}</option>`).join("")}</select></div>
+    </div>
+    <div class="field"><label class="field-label">Resumen del caso</label><textarea id="f-resumen" rows="3" placeholder="Qué pasó, en pocas líneas">${esc(p.resumen)}</textarea></div>
+    <details class="mas"><summary>${isNew?"El proceso ya venía avanzado: poner etapa y fechas":"Etapa, fechas de cada etapa y observaciones"}</summary>
+    <div class="grid2">
       <div class="field"><label class="field-label">Estado</label><select id="f-estado">${ESTADOS.map(e=>`<option ${p.estado===e?"selected":""}>${e}</option>`).join("")}</select>
         ${p.motivoArchivo==="Inhibitorio"&&p.estado==="Archivado"?`<div style="font-size:11px;color:var(--text-muted);margin-top:5px;">⚠️ Archivado automáticamente por Inhibitorio. Cambia el estado a otra opción distinta de "Archivado"/"Inhibitorio" para reactivarlo.</div>`:""}
       </div>
-      <div class="field"><label class="field-label">Prioridad</label><select id="f-prioridad">${["Alta","Media","Baja"].map(x=>`<option ${p.prioridad===x?"selected":""}>${x}</option>`).join("")}</select></div>
-    </div>
-    <div class="section-title" style="margin-top:6px;">Línea de tiempo procesal <span style="font-weight:400;font-size:11px;color:var(--text-muted);">(informe → indagación → investigación → pliego / archivo; se conservan todas las fechas)</span></div>
-    <div class="grid2">
       ${FECHAS_FLUJO.map(f=>`<div class="field"><label class="field-label">${f.label}</label><input type="date" id="f-${f.key}" value="${p[f.key]||""}"></div>`).join("")}
     </div>
-    <div class="field"><label class="field-label">Resumen del proceso</label><textarea id="f-resumen" rows="3" placeholder="Breve descripción del caso, para entenderlo de un vistazo">${esc(p.resumen)}</textarea></div>
-    <div class="field"><label class="field-label">Observaciones</label><textarea id="f-observaciones" rows="4">${esc(p.observaciones)}</textarea></div>
+    <div class="field"><label class="field-label">Observaciones</label><textarea id="f-observaciones" rows="3">${esc(p.observaciones)}</textarea></div>
+    </details>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
       <button class="btn" id="btn-cancel-form">Cancelar</button>
-      <button class="btn primary" id="btn-save-process">Guardar proceso</button>
+      <button class="btn primary" id="btn-save-process">${isNew?"Crear proceso":"Guardar cambios"}</button>
     </div>`;
 }
 function bindResumenForm(p, id){
   const cancelBtn = document.getElementById("btn-cancel-form");
-  if(cancelBtn) cancelBtn.addEventListener("click", ()=>{
-    if(id){ STATE.resumenEditMode = false; renderTabBody(p, id); }
-    else closeModal();
-  });
-  function addMonthsToVencimiento(months){
-    const baseStr = document.getElementById("f-fechaApertura").value || todayStr();
-    const base = new Date(baseStr+"T00:00:00");
-    const dia = base.getDate();
-    base.setMonth(base.getMonth()+months);
-    if(base.getDate()!==dia) base.setDate(0); // el mes destino no tiene ese día (30 nov + 3 meses): último día del mes
-    document.getElementById("f-fechaVencimiento").value = ymd(base);
-  }
+  cancelBtn.addEventListener("click", closeModal);
+  const addMonthsToVencimiento = m=>{ document.getElementById("f-fechaVencimiento").value = sumarMeses(document.getElementById("f-fechaApertura").value, m); };
   document.getElementById("f-venc-3m").addEventListener("click", ()=>addMonthsToVencimiento(3));
   document.getElementById("f-venc-6m").addEventListener("click", ()=>addMonthsToVencimiento(6));
   const saveBtn = document.getElementById("btn-save-process");
@@ -1366,33 +1527,7 @@ function bindResumenForm(p, id){
     FECHAS_FLUJO.forEach(f=>{ updated[f.key] = val(f.key) || null; });
     if(!updated.radicado){ toast("Ingresa al menos el radicado","err"); return; }
     saveBtn.disabled = true; // evita crear el proceso dos veces con doble clic
-    let autoArchived = false;
-    if(updated.estado==="Inhibitorio"){
-      updated.estado = "Archivado";
-      updated.motivoArchivo = "Inhibitorio";
-      autoArchived = true;
-    } else if(updated.motivoArchivo && updated.estado!=="Archivado"){
-      // si el proceso cambia de estado manualmente, se limpia el motivo de archivo automático
-      updated.motivoArchivo = "";
-    }
-    // Flujo de fechas: al cambiar a una etapa, se sella su fecha (hoy) si aún no tiene una.
-    // Nunca se borran las fechas de etapas anteriores.
-    if(p.estado !== updated.estado || !id){
-      const campo = ESTADO_A_FECHA[updated.estado];
-      if(campo && !updated[campo]) updated[campo] = todayStr();
-    }
-    if(updated.estado==="Archivado" && !updated.fechaArchivo) updated.fechaArchivo = todayStr();
-    // Si el estado cambió (se pasó a una nueva etapa procesal), los términos
-    // manuales que quedaron pendientes de la etapa anterior ya no aplican:
-    // se marcan como cumplidos para que no sigan apareciendo como "vencidos"
-    // en la tabla y las alertas, arrastrando al proceso con ellos.
-    let terminosAutoCompletados = 0;
-    if(id && p.estado !== updated.estado && Array.isArray(updated.terminos) && updated.terminos.length){
-      updated.terminos = updated.terminos.map(t=>{
-        if(!t.cumplido){ terminosAutoCompletados++; return { ...t, cumplido:true }; }
-        return t;
-      });
-    }
+    const { autoArchived, terminosCerrados:terminosAutoCompletados } = aplicarEtapa(p, updated, !id);
     if(id){
       try{
         const campos = {};
@@ -1404,8 +1539,8 @@ function bindResumenForm(p, id){
         if(terminosAutoCompletados>0) histMsg += ` (${terminosAutoCompletados} término(s) de la etapa anterior marcados como cumplidos automáticamente)`;
         await logHistorial(id, histMsg);
         toast(autoArchived? "Proceso archivado automáticamente (Inhibitorio)" : (terminosAutoCompletados>0? `Proceso guardado (${terminosAutoCompletados} término(s) vencidos de la etapa anterior se marcaron como cumplidos)` : "Proceso guardado"),"ok");
+        closeModal();
         await refreshAll();
-        openProcessModal(id);
       }catch(err){ toast("No se pudo guardar: "+(err.message||err),"err"); saveBtn.disabled = false; }
     } else {
       try{
@@ -1418,6 +1553,7 @@ function bindResumenForm(p, id){
         toast(autoArchived? "Proceso archivado automáticamente (Inhibitorio)" : "Proceso creado","ok");
         closeModal();
         await refreshAll();
+        go("caso", newId);
       }catch(err){ toast("No se pudo crear el proceso: "+(err.message||err),"err"); saveBtn.disabled = false; }
     }
   });
@@ -1432,46 +1568,45 @@ async function deleteProcess(id){
     if(error) toast("El proceso se eliminó, pero algunos archivos no: "+error.message,"err");
   }
   toast("Proceso eliminado","ok");
-  closeModal();
+  go("procesos", null, {force:true});
   await refreshAll();
 }
 
 /* ---- Acceso: asignar el proceso a perfiles de usuario ---- */
-async function renderAccesoTab(id){
-  const wrap = document.getElementById("acceso-wrap");
+async function renderAccesoTab(id, destino){
+  const wrap = destino || document.getElementById("acceso-wrap");
   const isAdmin = STATE.me && STATE.me.role === "admin";
   const [{ data: profiles, error: perr }, { data: asigns, error: aerr }] = await Promise.all([
     sbClient.from("profiles").select("id,email,role").order("email"),
     sbClient.from("process_assignments").select("user_id").eq("process_id", id),
   ]);
+  if(!destino && STATE.currentProcessId!==id) return; // la respuesta llegó cuando ya se abrió otro proceso
   if(perr || aerr){ wrap.innerHTML = `<div class="empty-hint">No se pudo cargar la información de acceso.</div>`; return; }
   const assignedIds = new Set((asigns||[]).map(a=>a.user_id));
   if(!isAdmin){
     const assignedEmails = (profiles||[]).filter(p=>assignedIds.has(p.id)).map(p=>p.email);
     wrap.innerHTML = `
-      <div class="section-title">Usuarios con acceso a este proceso</div>
       ${assignedEmails.length? assignedEmails.map(e=>`<div class="access-row">${esc(e)}</div>`).join("") : `<div class="empty-hint">Nadie más tiene este proceso asignado todavía.</div>`}
       <div class="empty-hint" style="text-align:left;margin-top:10px;">Solo un administrador puede cambiar las asignaciones.</div>`;
     return;
   }
   wrap.innerHTML = `
-    <div class="section-title">Asignar este proceso a</div>
     ${(profiles||[]).map(p=>`
-      <div class="access-row">
+      <label class="access-row">
         <input type="checkbox" data-assign-user="${p.id}" ${assignedIds.has(p.id)?"checked":""}>
         <div style="flex:1;">${esc(p.email)}</div>
         <span class="badge tag">${p.role==="admin"?"Administrador":"Usuario"}</span>
-      </div>`).join("") || `<div class="empty-hint">No hay usuarios creados todavía.</div>`}`;
+      </label>`).join("") || `<div class="empty-hint">No hay usuarios creados todavía.</div>`}`;
   wrap.querySelectorAll("[data-assign-user]").forEach(chk=> chk.addEventListener("change", async ()=>{
     const userId = chk.dataset.assignUser;
     if(chk.checked){
       const { error } = await sbClient.from("process_assignments").insert({process_id:id, user_id:userId});
       if(error){ toast("No se pudo asignar: "+error.message,"err"); chk.checked=false; return; }
-      toast("Usuario asignado","ok");
+      toast("Usuario asignado","ok"); refreshAll();
     } else {
       const { error } = await sbClient.from("process_assignments").delete().eq("process_id",id).eq("user_id",userId);
       if(error){ toast("No se pudo quitar el acceso: "+error.message,"err"); chk.checked=true; return; }
-      toast("Acceso removido","ok");
+      toast("Acceso removido","ok"); refreshAll();
     }
   }));
 }
@@ -1519,38 +1654,7 @@ function openShareDialog(id){
   });
 }
 
-/* ---- Actuaciones (timeline) ---- */
-async function renderActuacionesTab(id){
-  const acts = (await DB.byIndex("actuaciones","processId",id)).sort((a,b)=>(a.fecha||"").localeCompare(b.fecha||""));
-  const wrap = document.getElementById("tl-wrap");
-  wrap.innerHTML = `
-    <div style="display:flex;justify-content:flex-end;margin-bottom:14px;"><button class="btn sm primary" id="btn-add-act">+ Agregar actuación</button></div>
-    <div class="timeline">${acts.length? acts.map(a=>{
-      const overdue = a.fecha && a.fecha < todayStr() && !a.completado;
-      return `<div class="tl-item ${a.completado?'done':(overdue?'overdue':'')}"><div class="tl-dot"></div><div class="tl-card">
-        <div class="tl-top"><div class="tl-title">${esc(a.titulo)}</div><div style="display:flex;align-items:center;gap:8px;"><div class="tl-date">${fmtDate(a.fecha)}${a.hora?` · ${esc(a.hora)}`:""}</div><button class="btn sm ghost" data-toggle-act="${a.id}" title="${a.completado?"Volver a marcar como pendiente":"Marcar como cumplida (deja de generar avisos)"}">${a.completado?"↺ Pendiente":"✓ Cumplida"}</button><button class="btn sm ghost" data-del-act="${a.id}" title="Eliminar actuación">✕</button></div></div>
-        <div class="tl-desc">${esc(a.descripcion||"")}</div>
-        <div class="tl-meta"><span>👤 ${esc(a.responsable||"—")}</span>${a.documentoNombre?`<span>📎 ${esc(a.documentoNombre)}</span>`:""}</div>
-      </div></div>`;
-    }).join("") : `<div class="empty-hint">Aún no hay actuaciones registradas.</div>`}</div>`;
-  document.getElementById("btn-add-act").addEventListener("click", ()=> openActuacionForm(id));
-  wrap.querySelectorAll("[data-toggle-act]").forEach(btn=> btn.addEventListener("click", async ()=>{
-    const a = acts.find(x=>x.id===Number(btn.dataset.toggleAct));
-    btn.disabled = true;
-    await DB.patch("actuaciones", a.id, { completado: !a.completado });
-    await logHistorial(id, `Actuación "${a.titulo}" marcada como ${a.completado?"pendiente":"cumplida"}`);
-    await renderActuacionesTab(id);
-  }));
-  wrap.querySelectorAll("[data-del-act]").forEach(btn=> btn.addEventListener("click", async ()=>{
-    if(!confirm("¿Eliminar esta actuación del calendario? Esta acción no se puede deshacer.")) return;
-    const actId = Number(btn.dataset.delAct);
-    await DB.del("actuaciones", actId);
-    await logHistorial(id, "Actuación eliminada del calendario");
-    toast("Actuación eliminada","ok");
-    await refreshAll();
-    await renderActuacionesTab(id);
-  }));
-}
+/* ---- Actuaciones ---- */
 function openActuacionForm(id){
   const overlay = smallModal("Nueva actuación", `
     <div class="field"><label class="field-label">Título</label><input type="text" id="a-titulo" placeholder="Ej: Auto de pruebas / Declaración"></div>
@@ -1570,7 +1674,7 @@ function openActuacionForm(id){
       responsable:overlay.querySelector("#a-responsable").value.trim(), descripcion:overlay.querySelector("#a-desc").value.trim(), completado:false });
     await logHistorial(id, `Actuación agregada: ${titulo}`);
     overlay.remove(); toast("Actuación agregada","ok");
-    await refreshAll(); await renderActuacionesTab(id);
+    await refreshAll();
   });
   return overlay;
 }
@@ -1592,6 +1696,7 @@ function smallModal(title, bodyHTML, opts = {}){
 /* ---- Documentos ---- */
 async function renderDocumentosTab(id){
   const docs = await DB.byIndex("documentos","processId",id);
+  if(STATE.currentProcessId!==id) return;
   const wrap = document.getElementById("doc-wrap");
   wrap.innerHTML = `<div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
       <select id="doc-folder-select">${FOLDERS.map(f=>`<option>${f}</option>`).join("")}</select>
@@ -1613,10 +1718,10 @@ async function renderDocumentosTab(id){
   const foldersEl = document.getElementById("doc-folders");
   foldersEl.innerHTML = FOLDERS.map(f=>{
     const items = docs.filter(d=>d.carpeta===f);
-    return `<div class="doc-folder"><h4>📂 ${f} <span style="color:var(--text-muted);font-weight:600;">(${items.length})</span></h4>
+    return `<div class="doc-folder"><h4>${f} <span style="color:var(--text-muted);font-weight:600;">(${items.length})</span></h4>
       ${items.length? items.map(d=>`<div class="doc-item">
           <span>${docIcon(d)}</span><div class="fn">${esc(d.nombre)}</div><div class="fsz">${(d.tamano/1024).toFixed(1)} KB</div>
-          <button class="btn sm ghost" data-view-doc="${d.id}">👁 Ver</button>
+          <button class="btn sm ghost" data-view-doc="${d.id}">Ver</button>
           <button class="btn sm ghost" data-open-doc="${d.id}">Abrir</button>
           <button class="btn sm ghost" data-del-doc="${d.id}">✕</button>
         </div>`).join("") : `<div class="empty-hint" style="text-align:left;padding:6px 2px;">Sin documentos.</div>`}
@@ -1704,84 +1809,10 @@ function docPreviewUnavailable(d){
   </div>`;
 }
 
-/* ============================================================
-   TAREAS PENDIENTES (vista global, todos los procesos)
-   ============================================================ */
-const globalTasksOverlay = document.getElementById("global-tasks-overlay");
-function closeGlobalTasks(){ globalTasksOverlay.classList.remove("open"); }
-document.getElementById("global-tasks-close").addEventListener("click", closeGlobalTasks);
-globalTasksOverlay.addEventListener("click",(e)=>{ if(e.target===globalTasksOverlay) closeGlobalTasks(); });
-document.getElementById("btn-global-tasks").addEventListener("click", openGlobalTasksModal);
-
-async function updateGlobalTasksBadge(){
-  const all = await DB.all("tareas");
-  const pendientes = all.filter(t=>!t.hecha).length;
-  const badge = document.getElementById("global-tasks-count");
-  if(badge) badge.textContent = pendientes;
-}
-
-async function openGlobalTasksModal(){
-  await renderGlobalTasksBody();
-  globalTasksOverlay.classList.add("open");
-}
-
-async function renderGlobalTasksBody(){
-  const body = document.getElementById("global-tasks-body");
-  const all = await DB.all("tareas");
-  const pendientes = all.filter(t=>!t.hecha);
-  await updateGlobalTasksBadge();
-  if(!pendientes.length){
-    body.innerHTML = `<div class="empty-hint">🎉 No hay tareas pendientes en ningún proceso.</div>`;
-    return;
-  }
-  const grupos = {};
-  pendientes.forEach(t=>{ (grupos[t.processId]=grupos[t.processId]||[]).push(t); });
-  const processIds = Object.keys(grupos).map(Number).sort((a,b)=>{
-    const pa = STATE.processes.find(x=>x.id===a), pb = STATE.processes.find(x=>x.id===b);
-    return (pa&&pa.radicado||"").localeCompare(pb&&pb.radicado||"");
-  });
-  body.innerHTML = processIds.map(pid=>{
-    const p = STATE.processes.find(x=>x.id===pid);
-    const tareas = grupos[pid].sort((a,b)=>(b.creadoEn||"").localeCompare(a.creadoEn||""));
-    return `<div class="gtask-group">
-      <div class="gtask-group-head" data-open-proc="${pid}">
-        <span class="rad">${esc(p?p.radicado:"(proceso eliminado)")}</span>
-        <span class="inv">${esc(p?p.investigado||"":"")}</span>
-        <span class="n">${tareas.length}</span>
-      </div>
-      ${tareas.map(t=>`<div class="task-item">
-        <input type="checkbox" data-gtoggle-tarea="${t.id}">
-        <div class="tt">${esc(t.titulo)}</div>
-        <button class="btn sm ghost" data-gdel-tarea="${t.id}" title="Eliminar tarea">✕</button>
-      </div>`).join("")}
-    </div>`;
-  }).join("");
-  body.querySelectorAll("[data-open-proc]").forEach(el=> el.addEventListener("click",()=>{
-    closeGlobalTasks();
-    openProcessModal(Number(el.dataset.openProc));
-  }));
-  body.querySelectorAll("[data-gtoggle-tarea]").forEach(chk=> chk.addEventListener("change", async ()=>{
-    const tid = Number(chk.dataset.gtoggleTarea);
-    const t = await DB.get("tareas", tid);
-    t.hecha = true;
-    await DB.put("tareas", t);
-    await logHistorial(t.processId, `Tarea "${t.titulo}" marcada como hecha`);
-    toast("Tarea marcada como hecha","ok");
-    await renderGlobalTasksBody();
-  }));
-  body.querySelectorAll("[data-gdel-tarea]").forEach(btn=> btn.addEventListener("click", async ()=>{
-    if(!confirm("¿Eliminar esta tarea?")) return;
-    const tid = Number(btn.dataset.gdelTarea);
-    const t = await DB.get("tareas", tid);
-    await DB.del("tareas", tid);
-    await logHistorial(t.processId, "Tarea eliminada");
-    await renderGlobalTasksBody();
-  }));
-}
-
 /* ---- Personas ---- */
 async function renderPersonasTab(id){
   const personas = await DB.byIndex("personas","processId",id);
+  if(STATE.currentProcessId!==id) return;
   const wrap = document.getElementById("per-wrap");
   wrap.innerHTML = `<div style="display:flex;justify-content:flex-end;margin-bottom:14px;"><button class="btn sm primary" id="btn-add-persona">+ Agregar persona</button></div>
     <div>${personas.length? personas.map(pe=>`<div class="persona-card">
@@ -1810,138 +1841,6 @@ async function renderPersonasTab(id){
   wrap.querySelectorAll("[data-del-per]").forEach(btn=> btn.addEventListener("click", async ()=>{ if(!confirm("¿Eliminar esta persona del proceso?")) return; await DB.del("personas", Number(btn.dataset.delPer)); await logHistorial(id, "Persona eliminada"); await renderPersonasTab(id); }));
 }
 
-/* ---- Términos ---- */
-function renderTerminosTab(p, id){
-  const wrap = document.getElementById("term-wrap");
-  const terms = p.terminos||[];
-  wrap.innerHTML = `
-    <div class="card panel" style="margin-bottom:16px;">
-      <div class="section-title">Calculadora de términos (días hábiles, festivos colombianos incluidos)</div>
-      <div class="grid3">
-        <div class="field"><label class="field-label">Plantilla</label><select id="t-plantilla"><option value="">Personalizado</option>${TERM_PLANTILLAS.map(t=>`<option value="${t.dias}" data-nm="${t.nombre}">${t.nombre} (${t.dias}d)</option>`).join("")}</select></div>
-        <div class="field"><label class="field-label">Nombre del término</label><input type="text" id="t-nombre" placeholder="Ej: Descargos"></div>
-        <div class="field"><label class="field-label">Fecha inicio</label><input type="date" id="t-inicio" value="${todayStr()}"></div>
-        <div class="field"><label class="field-label">Días hábiles</label><input type="number" id="t-dias" value="10" min="1"></div>
-        <div class="field"><label class="field-label">Vence el</label><input type="text" id="t-resultado" readonly style="font-weight:700;"></div>
-        <div class="field" style="display:flex;align-items:flex-end;"><button class="btn primary" id="t-add" style="width:100%;">+ Agregar término</button></div>
-      </div>
-    </div>
-    <div id="term-list">${terms.length? terms.map((t,i)=>{
-      const left = businessDaysBetween(new Date(), new Date(t.fechaVence+"T00:00:00"));
-      const overdue = !t.cumplido && t.fechaVence < todayStr();
-      return `<div class="term-card"><div class="info"><div class="nm">${esc(t.nombre)} ${t.cumplido?'<span class="badge priority-baja">Cumplido</span>':''}</div><div class="dd">Vence ${fmtDate(t.fechaVence)}</div></div>
-        <div class="days-left" style="color:${t.cumplido?'var(--success)':overdue?'var(--danger)':(left<=5?'var(--warning)':'var(--text)')}">${t.cumplido?'✓':(overdue? (Math.abs(left)+'d venc.') : (left+'d'))}</div>
-        ${!t.cumplido?`<button class="btn sm" data-done="${i}">Marcar cumplido</button>`:""}
-        <button class="btn sm ghost" data-remove="${i}">✕</button></div>`;
-    }).join("") : `<div class="empty-hint">Aún no hay términos configurados para este proceso.</div>`}</div>`;
-
-  function recalc(){
-    const dias = Number(document.getElementById("t-dias").value||0);
-    const start = document.getElementById("t-inicio").value;
-    if(!start || !dias){ document.getElementById("t-resultado").value=""; return; }
-    const due = addBusinessDays(new Date(start+"T00:00:00"), dias);
-    document.getElementById("t-resultado").value = fmtDate(ymd(due));
-  }
-  document.getElementById("t-dias").addEventListener("input", recalc);
-  document.getElementById("t-inicio").addEventListener("input", recalc);
-  document.getElementById("t-plantilla").addEventListener("change",(e)=>{
-    const opt = e.target.selectedOptions[0];
-    if(opt.value){ document.getElementById("t-dias").value = opt.value; document.getElementById("t-nombre").value = opt.dataset.nm; }
-    recalc();
-  });
-  recalc();
-  document.getElementById("t-add").addEventListener("click", async ()=>{
-    const nombre = document.getElementById("t-nombre").value.trim() || "Término";
-    const dias = Number(document.getElementById("t-dias").value||0);
-    const start = document.getElementById("t-inicio").value;
-    if(!start || !dias){ toast("Completa fecha de inicio y días","err"); return; }
-    const due = ymd(addBusinessDays(new Date(start+"T00:00:00"), dias));
-    await saveTerminos(ts=>{ ts.push({nombre, fechaInicio:start, dias, fechaVence:due, cumplido:false}); },
-      `Término agregado: ${nombre} (vence ${fmtDate(due)})`);
-    toast("Término agregado","ok");
-  });
-  // Lee la lista actual del servidor, aplica el cambio y guarda solo los términos,
-  // para no borrar lo que otro usuario (o el servidor de alertas) haya escrito.
-  async function saveTerminos(change, histMsg){
-    const actual = await DB.get("processes", id);
-    if(!actual) throw new Error("Ese proceso ya no existe o no tienes acceso.");
-    const ts = [...(actual.terminos||[])];
-    change(ts);
-    await DB.patch("processes", id, { terminos:ts, actualizadoEn:new Date().toISOString() });
-    await logHistorial(id, histMsg);
-    await refreshAll();
-    if(document.getElementById("term-wrap")) renderTerminosTab(STATE.processes.find(x=>x.id===id) || p, id);
-  }
-  function locate(ts, t){
-    const k = ts.findIndex(x=> x.nombre===t.nombre && x.fechaVence===t.fechaVence && x.fechaInicio===t.fechaInicio && !!x.cumplido===!!t.cumplido);
-    if(k<0) throw new Error("Otro usuario cambió este término. Vuelve a abrir el proceso.");
-    return k;
-  }
-  wrap.querySelectorAll("[data-done]").forEach(btn=> btn.addEventListener("click", async ()=>{
-    const t = terms[Number(btn.dataset.done)];
-    await saveTerminos(ts=>{ const k = locate(ts,t); ts[k] = { ...ts[k], cumplido:true }; }, `Término cumplido: ${t.nombre} (vencía ${fmtDate(t.fechaVence)})`);
-  }));
-  wrap.querySelectorAll("[data-remove]").forEach(btn=> btn.addEventListener("click", async ()=>{
-    const t = terms[Number(btn.dataset.remove)];
-    if(!confirm(`¿Eliminar el término "${t.nombre}"?`)) return;
-    await saveTerminos(ts=>{ ts.splice(locate(ts,t),1); }, `Término eliminado: ${t.nombre} (vencía ${fmtDate(t.fechaVence)})`);
-  }));
-}
-
-/* ---- Tareas ---- */
-async function renderTareasTab(id){
-  const wrap = document.getElementById("tareas-wrap");
-  const tareas = (await DB.byIndex("tareas","processId",id)).sort((a,b)=>{
-    if(a.hecha!==b.hecha) return a.hecha?1:-1;
-    return (b.creadoEn||"").localeCompare(a.creadoEn||"");
-  });
-  const pendientes = tareas.filter(t=>!t.hecha);
-  const hechas = tareas.filter(t=>t.hecha);
-  function taskRow(t){
-    return `<div class="task-item ${t.hecha?'done':''}">
-      <input type="checkbox" data-toggle-tarea="${t.id}" ${t.hecha?"checked":""}>
-      <div class="tt">${esc(t.titulo)}</div>
-      <button class="btn sm ghost" data-del-tarea="${t.id}" title="Eliminar tarea">✕</button>
-    </div>`;
-  }
-  wrap.innerHTML = `
-    <div style="display:flex;gap:8px;margin-bottom:16px;">
-      <input type="text" id="tarea-nueva" placeholder="Escribe una nueva tarea y presiona Enter..." style="flex:1;">
-      <button class="btn primary" id="btn-add-tarea">+ Agregar tarea</button>
-    </div>
-    <div class="section-title">Pendientes <span class="cnt">${pendientes.length}</span></div>
-    <div id="tareas-pendientes" style="margin-bottom:20px;">${pendientes.length? pendientes.map(taskRow).join("") : `<div class="empty-hint">Sin tareas pendientes.</div>`}</div>
-    ${hechas.length? `<div class="section-title">Hechas <span class="cnt">${hechas.length}</span></div>
-    <div id="tareas-hechas">${hechas.map(taskRow).join("")}</div>` : ""}`;
-
-  async function addTarea(){
-    const input = document.getElementById("tarea-nueva");
-    const titulo = input.value.trim();
-    if(!titulo){ toast("Escribe el texto de la tarea","err"); return; }
-    await DB.add("tareas", { processId:id, titulo, hecha:false, creadoEn:new Date().toISOString() });
-    await logHistorial(id, `Tarea agregada: ${titulo}`);
-    await renderTareasTab(id);
-  }
-  document.getElementById("btn-add-tarea").addEventListener("click", addTarea);
-  document.getElementById("tarea-nueva").addEventListener("keydown",(e)=>{ if(e.key==="Enter"){ e.preventDefault(); addTarea(); } });
-
-  wrap.querySelectorAll("[data-toggle-tarea]").forEach(chk=> chk.addEventListener("change", async ()=>{
-    const tid = Number(chk.dataset.toggleTarea);
-    const t = await DB.get("tareas", tid);
-    t.hecha = chk.checked;
-    await DB.put("tareas", t);
-    await logHistorial(id, `Tarea "${t.titulo}" marcada como ${t.hecha?"hecha":"pendiente"}`);
-    await renderTareasTab(id);
-  }));
-  wrap.querySelectorAll("[data-del-tarea]").forEach(btn=> btn.addEventListener("click", async ()=>{
-    if(!confirm("¿Eliminar esta tarea?")) return;
-    const tid = Number(btn.dataset.delTarea);
-    await DB.del("tareas", tid);
-    await logHistorial(id, "Tarea eliminada");
-    await renderTareasTab(id);
-  }));
-}
-
 /* ---- Notas (markdown ligero) ---- */
 function mdToHtml(md){
   return esc(md)
@@ -1955,11 +1854,11 @@ function mdToHtml(md){
 async function renderNotasTab(id){
   const wrap = document.getElementById("notas-wrap");
   const notas = (await DB.byIndex("notas_items","processId",id)).sort((a,b)=> b.fecha.localeCompare(a.fecha));
+  if(STATE.currentProcessId!==id) return;
   wrap.innerHTML = `
     <div class="card panel" style="margin-bottom:16px;">
-      <div class="toolbar"><div class="section-title" style="margin:0;">Nueva nota</div><div class="flexgrow"></div><span style="font-size:11.5px;color:var(--text-muted);">Soporta **negrita**, *cursiva*, \`código\`, listas y checklists \`- [ ]\`</span></div>
-      <textarea class="notes-area" id="notas-area" placeholder="Escribe una nueva nota del expediente..." style="min-height:110px;"></textarea>
-      <div style="display:flex;justify-content:flex-end;margin-top:10px;"><button class="btn primary" id="notas-save">+ Añadir nota</button></div>
+      <textarea class="notes-area" id="notas-area" placeholder="Escribe una nota. **negrita**, *cursiva*, - lista" aria-label="Nueva nota"></textarea>
+      <div style="display:flex;justify-content:flex-end;margin-top:10px;"><button class="btn primary" id="notas-save">Guardar nota</button></div>
     </div>
     <div id="notas-list">${notas.length? notas.map(n=>`
       <div class="card panel" style="margin-bottom:12px;" data-nota-card="${n.id}">
@@ -1971,7 +1870,7 @@ async function renderNotasTab(id){
           </div>
         </div>
         <div class="nota-view" style="font-size:13px;line-height:1.7;">${mdToHtml(n.content)}</div>
-      </div>`).join("") : `<div class="empty-hint">Aún no hay notas. Escribe la primera arriba.</div>`}
+      </div>`).join("") : `<div class="empty-hint">Aún no hay notas. </div>`}
     </div>`;
   document.getElementById("notas-save").addEventListener("click", async ()=>{
     const content = document.getElementById("notas-area").value.trim();
@@ -2015,6 +1914,7 @@ async function renderNotasTab(id){
 /* ---- Historial ---- */
 async function renderHistorialTab(id){
   const hist = (await DB.byIndex("historial","processId",id)).sort((a,b)=>b.fecha.localeCompare(a.fecha));
+  if(STATE.currentProcessId!==id) return;
   document.getElementById("hist-wrap").innerHTML = hist.length? hist.map(h=>`
     <div class="hist-row"><div class="when">${new Date(h.fecha).toLocaleString("es-CO")}</div><div>${esc(h.cambio)} <span style="color:var(--text-muted);">— ${esc(h.usuario)}</span></div></div>`).join("")
     : `<div class="empty-hint">Sin historial todavía.</div>`;
@@ -2163,7 +2063,7 @@ document.getElementById("btn-telegram-config").addEventListener("click", async (
       4. Pega aquí el Chat ID (para un grupo, añade el bot al grupo y usa el ID negativo del grupo).
     </div>
     <div class="field"><label class="field-label">Chat ID</label><input type="text" id="tg-chat" value="${esc(cfg.chatId)}" placeholder="Ej: 123456789"></div>
-    <div style="font-size:11.5px;color:var(--text-muted);margin:-4px 0 12px;">Se envía a la misma hora que WhatsApp y las notificaciones de la app (se cambia en «Alertas WhatsApp»).</div>
+    <div style="font-size:11.5px;color:var(--text-muted);margin:-4px 0 12px;">Se envía a la misma hora que WhatsApp y las notificaciones de la app (se cambia en «Hora de las alertas»).</div>
     <div class="field" style="display:flex;align-items:center;gap:8px;">
       <input type="checkbox" id="tg-enabled" style="width:auto;" ${cfg.enabled?"checked":""}>
       <label for="tg-enabled" style="font-size:13px;">Activar envío automático por Telegram</label>
@@ -2351,14 +2251,13 @@ document.getElementById("btn-export-exec").addEventListener("click", ()=>{
    La interfaz se dibuja con innerHTML, así que cada elemento nuevo que responde
    al clic se completa aquí en un solo lugar.
    ============================================================ */
-const CLICKABLE = ".sb-item,.sb-search,.alert-row[data-open],.alert-row[data-pid],.kcard,.tab,.cal-evt[data-pid],.pal-item,.gtask-group-head,#data-table th,#data-table tbody tr[data-id]";
-function markSelectedTab(){ document.querySelectorAll("#modal-tabs .tab").forEach(t=> t.setAttribute("aria-selected", String(t.classList.contains("active")))); }
+const CLICKABLE = ".alert-row[data-pid],.kcard,.cal-evt[data-pid],.pal-item,#data-table th,#data-table tbody tr[data-id]";
 let labelSeq = 0;
 function enhance(root){
   root.querySelectorAll(CLICKABLE).forEach(el=>{
     if(el.hasAttribute("tabindex")) return;
     el.tabIndex = 0;
-    if(!/^(TR|TH)$/.test(el.tagName)) el.setAttribute("role", el.classList.contains("tab") ? "tab" : "button");
+    if(!/^(TR|TH)$/.test(el.tagName)) el.setAttribute("role","button");
   });
   root.querySelectorAll("label.field-label:not([for])").forEach(l=>{
     const f = l.parentElement.querySelector("input,select,textarea");
@@ -2366,18 +2265,16 @@ function enhance(root){
     if(!f.id) f.id = "campo-"+(++labelSeq);
     l.htmlFor = f.id;
   });
-  const tabs = document.getElementById("modal-tabs");
-  if(tabs && !tabs.hasAttribute("role")){ tabs.setAttribute("role","tablist"); markSelectedTab(); }
 }
 enhance(document);
 new MutationObserver(ms=>{ new Set(ms.filter(m=>m.addedNodes.length).map(m=>m.target)).forEach(enhance); }).observe(document.body,{childList:true,subtree:true});
 
 function topOverlay(){
-  const open = [...document.querySelectorAll("#modal-overlay.open,#global-tasks-overlay.open,#doc-viewer-overlay.open,.small-modal-overlay,#palette-overlay.open,#login-overlay.open")];
+  const open = [...document.querySelectorAll("#modal-overlay.open,#doc-viewer-overlay.open,.small-modal-overlay,#palette-overlay.open,#login-overlay.open")];
   return open.sort((a,b)=> (Number(getComputedStyle(a).zIndex)||0)-(Number(getComputedStyle(b).zIndex)||0)).pop();
 }
 document.addEventListener("keydown",(e)=>{
-  if((e.key==="Enter"||e.key===" ") && e.target.matches && e.target.matches(CLICKABLE+",#theme-toggle")){ e.preventDefault(); e.target.click(); return; }
+  if((e.key==="Enter"||e.key===" ") && e.target.matches && e.target.matches(CLICKABLE)){ e.preventDefault(); e.target.click(); return; }
   if(e.key!=="Tab") return;
   const ov = topOverlay(); if(!ov) return; // con una ventana abierta, Tab no se sale de ella
   const f = [...ov.querySelectorAll('a[href],button,input,select,textarea,[tabindex="0"]')].filter(x=>!x.disabled && x.offsetParent!==null);
@@ -2389,11 +2286,7 @@ document.addEventListener("keydown",(e)=>{
 async function init(){
   // Tema guardado en este navegador (se aplica antes de pedir nada a la base de datos)
   try{
-    if(localStorage.getItem("ocid-theme")==="dark"){
-      document.documentElement.setAttribute("data-theme","dark");
-      document.getElementById("theme-toggle").querySelector(".dot").textContent="☀";
-      document.getElementById("theme-toggle").setAttribute("aria-checked","true");
-    }
+    if(localStorage.getItem("ocid-theme")==="dark") setTheme("dark");
   }catch(e){}
   const { data: { session } } = await sbClient.auth.getSession();
   if(!session){

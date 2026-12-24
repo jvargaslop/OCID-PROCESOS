@@ -5,30 +5,32 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Proceso compartido — OCID PROCESOS</title>
 <style>
-  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#F7F8FA;color:#12151B;margin:0;}
+  @font-face{font-family:"Atkinson";src:url("fonts/atkinson.woff2") format("woff2");font-weight:200 800;font-display:swap;}
+  :focus-visible{outline:3px solid #5B3F92;outline-offset:2px;}
+  body{font-family:"Atkinson",system-ui,sans-serif;font-size:16px;line-height:1.45;background:#F3F2F7;color:#1E1533;border-top:8px solid #3A2560;margin:0;}
   .wrap{max-width:720px;margin:0 auto;padding:40px 20px 60px;}
-  .card{background:#fff;border:1px solid #E4E7EC;border-radius:14px;padding:24px 26px;margin-bottom:16px;box-shadow:0 1px 2px rgba(16,24,40,.06);}
-  h1{font-size:18px;margin:0 0 4px;color:#3A2560;}
-  p.sub{color:#8A93A3;font-size:13px;margin:0 0 20px;}
-  label{font-size:12.5px;font-weight:700;color:#4B5262;display:block;margin-bottom:6px;}
-  input[type=password]{width:100%;padding:10px;border:1px solid #E4E7EC;border-radius:8px;font-size:15px;box-sizing:border-box;margin-bottom:14px;}
-  button{background:#00814F;color:#fff;border:none;padding:10px 18px;border-radius:8px;font-size:14px;font-weight:700;cursor:pointer;}
-  .err{background:#FDEBEC;color:#DC2626;padding:10px 12px;border-radius:8px;font-size:13px;margin-bottom:14px;}
+  .card{background:#fff;border:1px solid #D6D2E2;border-radius:14px;padding:24px 26px;margin-bottom:16px;}
+  h1{font-size:24px;margin:0 0 4px;color:#3A2560;}
+  p.sub{color:#5E5673;font-size:14.5px;margin:0 0 20px;}
+  label{font-size:14.5px;font-weight:700;color:#463D5C;display:block;margin-bottom:6px;}
+  input[type=password]{width:100%;padding:10px;border:1px solid #D6D2E2;border-radius:8px;font-size:15px;box-sizing:border-box;margin-bottom:14px;}
+  button{background:#00734A;color:#fff;border:none;min-height:44px;padding:10px 18px;border-radius:8px;font-size:16px;font-weight:700;cursor:pointer;}
+  .err{background:#FBE6E4;color:#B4201A;padding:10px 12px;border-radius:8px;font-size:14.5px;margin-bottom:14px;}
   .hidden{display:none;}
-  .badge{display:inline-block;padding:2px 9px;border-radius:20px;font-size:11.5px;font-weight:700;background:#E4F5EC;color:#00814F;}
-  .section-title{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:#8A93A3;margin:0 0 10px;}
+  .badge{display:inline-block;padding:2px 9px;border-radius:20px;font-size:14.5px;font-weight:700;background:#DDF1E7;color:#00734A;}
+  .section-title{font-size:14.5px;font-weight:700;color:#5E5673;margin:0 0 10px;}
   .vf{margin-bottom:12px;}
-  .vf .l{font-size:11px;font-weight:700;color:#8A93A3;text-transform:uppercase;}
-  .vf .v{font-size:14px;}
+  .vf .l{font-size:14.5px;font-weight:700;color:#5E5673;}
+  .vf .v{font-size:16px;}
   .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px;}
-  .tl-item{border-left:2px solid #E4E7EC;padding:0 0 14px 16px;margin-left:4px;position:relative;}
-  .tl-item::before{content:"";position:absolute;left:-5px;top:2px;width:8px;height:8px;border-radius:50%;background:#00814F;}
-  .tl-title{font-weight:700;font-size:13px;}
-  .tl-date{font-size:11.5px;color:#8A93A3;}
-  .tl-desc{font-size:12.5px;color:#4B5262;margin-top:3px;}
-  .note-card{border:1px solid #E4E7EC;border-radius:10px;padding:10px 12px;margin-bottom:8px;font-size:13px;}
-  .note-date{font-size:11px;color:#8A93A3;margin-bottom:4px;}
-  .foot-note{font-size:11.5px;color:#8A93A3;text-align:center;margin-top:20px;}
+  .tl-item{border-left:2px solid #D6D2E2;padding:0 0 14px 16px;margin-left:4px;position:relative;}
+  .tl-item::before{content:"";position:absolute;left:-5px;top:2px;width:8px;height:8px;border-radius:50%;background:#00734A;}
+  .tl-title{font-weight:700;font-size:14.5px;}
+  .tl-date{font-size:14.5px;color:#5E5673;}
+  .tl-desc{font-size:14.5px;color:#463D5C;margin-top:3px;}
+  .note-card{border:1px solid #D6D2E2;border-radius:10px;padding:10px 12px;margin-bottom:8px;font-size:14.5px;}
+  .note-date{font-size:14.5px;color:#5E5673;margin-bottom:4px;}
+  .foot-note{font-size:14.5px;color:#5E5673;text-align:center;margin-top:20px;}
   @media (max-width:560px){ .grid2{grid-template-columns:1fr;} }
 </style>
 </head>
@@ -38,7 +40,7 @@
     <h1>Proceso compartido — OCID PROCESOS</h1>
     <p class="sub">Este enlace requiere una clave de acceso que te debió compartir la persona que te lo envió.</p>
     <div id="err-box" class="err hidden"></div>
-    <label>Clave de acceso</label>
+    <label for="password">Clave de acceso</label>
     <input type="password" id="password" placeholder="Ingresa la clave">
     <button id="btn-enter">Ver proceso</button>
   </div>
@@ -104,19 +106,19 @@ function render(data){
   html += `<div class="card"><div class="section-title">Actuaciones (${actuaciones.length})</div>`;
   html += actuaciones.length? actuaciones.map(a=>`
     <div class="tl-item"><div class="tl-title">${esc(a.titulo||"")}</div><div class="tl-date">${fmtDate(a.fecha)}${a.hora?" · "+esc(a.hora):""}</div>${a.descripcion?`<div class="tl-desc">${esc(a.descripcion)}</div>`:""}</div>`).join("")
-    : `<p style="color:#8A93A3;font-size:13px;">Sin actuaciones registradas.</p>`;
+    : `<p style="color:#5E5673;">Sin actuaciones registradas.</p>`;
   html += `</div>`;
 
   html += `<div class="card"><div class="section-title">Personas relacionadas (${personas.length})</div>`;
   html += personas.length? personas.map(pe=>`
     <div class="vf"><div class="l">${esc(pe.rol||"")}</div><div class="v">${esc(pe.nombre||"")} ${pe.telefono?" · "+esc(pe.telefono):""}</div></div>`).join("")
-    : `<p style="color:#8A93A3;font-size:13px;">Sin personas registradas.</p>`;
+    : `<p style="color:#5E5673;">Sin personas registradas.</p>`;
   html += `</div>`;
 
   if(enlaceExpediente || enlaceAnexos){
     html += `<div class="card"><div class="section-title">Documentos</div>`;
-    if(enlaceExpediente) html += `<p style="font-size:13px;margin-bottom:10px;">📎 <a href="${safeUrl(enlaceExpediente)}" target="_blank" rel="noopener noreferrer">Abrir expediente completo</a></p>`;
-    if(enlaceAnexos) html += `<p style="font-size:13px;margin-bottom:0;">📎 <a href="${safeUrl(enlaceAnexos)}" target="_blank" rel="noopener noreferrer">Abrir anexos</a></p>`;
+    if(enlaceExpediente) html += `<p style="margin-bottom:10px;">📎 <a href="${safeUrl(enlaceExpediente)}" target="_blank" rel="noopener noreferrer">Abrir expediente completo</a></p>`;
+    if(enlaceAnexos) html += `<p style="margin-bottom:0;">📎 <a href="${safeUrl(enlaceAnexos)}" target="_blank" rel="noopener noreferrer">Abrir anexos</a></p>`;
     html += `</div>`;
   }
 
