@@ -382,7 +382,7 @@ textarea.notes-area{min-height:220px;resize:vertical;font-family:var(--font-mono
 .gtask-group-head .n{margin-left:auto;font-size:11px;font-weight:700;color:var(--text-muted);background:var(--surface-2);padding:1px 8px;border-radius:20px;}
 
 .hidden{display:none !important;}
-.toast-wrap{position:fixed;bottom:20px;right:20px;z-index:300;display:flex;flex-direction:column;gap:8px;}
+.toast-wrap{position:fixed;bottom:20px;right:20px;z-index:600;display:flex;flex-direction:column;gap:8px;}
 .toast{background:var(--bg-elevated);border:1px solid var(--border);box-shadow:var(--shadow-md);border-radius:10px;padding:11px 15px;font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px;animation:toastin .18s ease;}
 @keyframes toastin{from{opacity:0;transform:translateY(8px);}to{opacity:1;transform:translateY(0);}}
 .toast.ok{border-color:var(--success);color:var(--success);}
@@ -426,7 +426,7 @@ textarea.notes-area{min-height:220px;resize:vertical;font-family:var(--font-mono
   #content{padding:14px 12px 60px;}
   .modal-body{padding:14px;}
   .modal-head{padding:12px 14px;}
-  #modal-overlay, #doc-viewer-overlay, #global-tasks-overlay{padding:8px;}
+  #modal-overlay, .small-modal-overlay, #doc-viewer-overlay, #global-tasks-overlay{padding:8px;}
   .modal{max-height:94vh;}
 
   .cal-grid{font-size:10px;}

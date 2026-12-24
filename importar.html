@@ -110,6 +110,7 @@ document.getElementById("btn-import").addEventListener("click", async ()=>{
     log(`Procesos a importar: ${oldProcesses.length}`);
     for(const p of oldProcesses){
       const { id: oldId, ...rest } = p;
+      for(const k in rest) if(/^fecha/.test(k) && rest[k]==="") rest[k] = null; // Postgres no acepta fechas vacías
       if("_waSent" in rest){ rest.wa_sent = rest._waSent; delete rest._waSent; }
       const { data: inserted, error } = await sb.from("processes").insert(rest).select().single();
       if(error){ log(`✕ Error en proceso "${p.radicado||oldId}": ${error.message}`, "err"); continue; }

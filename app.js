@@ -35,8 +35,14 @@ const STORE_TABLE = {
 // base de datos la columna se llama process_id (snake_case)
 const CHILD_STORES = new Set(["actuaciones","documentos","personas","notas_items","tareas","historial"]);
 
+// Columnas de tipo "date": Postgres rechaza el texto vacío, así que "sin fecha" se envía como null.
+const DATE_COLS = {
+  processes: ["fechaApertura","fechaVencimiento","fechaInforme","fechaIndagacion","fechaInvestigacion","fechaPliego","fechaArchivo"],
+  actuaciones: ["fecha"],
+};
 function toRow(store, obj){
   const row = { ...obj };
+  (DATE_COLS[store]||[]).forEach(c=>{ if(row[c]==="") row[c] = null; });
   delete row.id; // "id" es generated always as identity: nunca se envía en insert/update, se referencia aparte con .eq("id", ...)
   if(CHILD_STORES.has(store) && "processId" in row){
     row.process_id = row.processId;
@@ -87,6 +93,12 @@ const DB = {
     if(error) throw error;
     return obj;
   },
+  // Actualiza solo los campos indicados, para no pisar cambios que otro usuario hizo mientras tanto.
+  async patch(store, id, fields){
+    const { data, error } = await sbClient.from(STORE_TABLE[store]).update(toRow(store,fields)).eq("id", id).select("id");
+    if(error) throw error;
+    if(!data || !data.length) throw new Error("El registro ya no existe o no tienes permiso para modificarlo.");
+  },
   async get(store, key){
     const table = STORE_TABLE[store];
     if(store==="meta"){
@@ -106,10 +118,16 @@ const DB = {
   },
   async all(store){
     const table = STORE_TABLE[store];
-    const { data, error } = await sbClient.from(table).select("*").order("id",{ascending:true}).limit(5000);
-    if(error) throw error;
-    if(store==="meta") return (data||[]).map(r=>({key:r.key, value:r.value}));
-    return (data||[]).map(r=>fromRow(store,r));
+    // Supabase entrega máximo 1000 filas por consulta: se piden por páginas.
+    const PAGE = 1000, rows = [];
+    for(let from=0; ; from+=PAGE){
+      const { data, error } = await sbClient.from(table).select("*").order(store==="meta"?"key":"id",{ascending:true}).range(from, from+PAGE-1);
+      if(error) throw error;
+      rows.push(...(data||[]));
+      if(!data || data.length<PAGE) break;
+    }
+    if(store==="meta") return rows.map(r=>({key:r.key, value:r.value}));
+    return rows.map(r=>fromRow(store,r));
   },
   async byIndex(store, idx, val){
     const table = STORE_TABLE[store];
@@ -126,6 +144,24 @@ const DB = {
   },
 };
 
+// Crea un proceso. No se puede pedir la fila de vuelta en el mismo insert: un usuario normal
+// solo puede leerla después de que la base de datos se la asigna (trigger asignar_creador).
+async function createProcess(obj){
+  const { error } = await sbClient.from("processes").insert(toRow("processes", obj));
+  if(error) throw error;
+  const { data, error: selErr } = await sbClient.from("processes").select("id")
+    .eq("created_by", STATE.me.id).eq("radicado", obj.radicado).order("id",{ascending:false}).limit(1);
+  if(selErr) throw selErr;
+  if(!data || !data.length) throw new Error("El proceso se guardó, pero no quedó asignado a ti. No lo crees de nuevo: pide a un administrador que te lo asigne.");
+  return data[0].id;
+}
+
+// Cualquier error de guardado o carga que no se haya atendido se muestra, en vez de fallar en silencio.
+window.addEventListener("unhandledrejection",(e)=>{
+  console.error(e.reason);
+  toast("No se pudo completar la acción: "+((e.reason && e.reason.message) || e.reason || "error desconocido"),"err");
+});
+
 /* ---- Autenticación ---- */
 const loginOverlay = document.getElementById("login-overlay");
 function showLogin(){ loginOverlay.classList.add("open"); }
@@ -138,7 +174,7 @@ async function doLogin(){
   errBox.classList.add("hidden");
   if(!email || !password){ errBox.textContent = "Ingresa tu correo y tu contraseña."; errBox.classList.remove("hidden"); return; }
   const { error } = await sbClient.auth.signInWithPassword({ email, password });
-  if(error){ errBox.textContent = "No pudimos iniciar sesión: " + error.message; errBox.classList.remove("hidden"); return; }
+  if(error){ errBox.textContent = "No pudimos iniciar sesión: " + (/invalid login credentials/i.test(error.message) ? "el correo o la contraseña no son correctos." : error.message); errBox.classList.remove("hidden"); return; }
   hideLogin();
   await onAuthReady();
 }
@@ -275,6 +311,7 @@ async function onAuthReady(){
   await loadMyProfile();
   initDashScope();
   wireRealtimeSync();
+  syncPushSubscription();
   await refreshAll();
 }
 
@@ -471,6 +508,7 @@ document.querySelectorAll(".sb-item[data-view]").forEach(el=>{
     document.querySelectorAll(".sb-item[data-view]").forEach(x=>x.classList.remove("active"));
     el.classList.add("active");
     STATE.view = el.dataset.view;
+    document.getElementById("view-sub").textContent = "";
     document.querySelectorAll(".view").forEach(v=>v.classList.remove("active"));
     document.getElementById("view-"+STATE.view).classList.add("active");
     const titles={dashboard:"Dashboard",kanban:"Vista Kanban",table:"Vista Tabla",calendar:"Calendario",stats:"Estadísticas"};
@@ -583,9 +621,9 @@ function renderDashboard(){
   renderDistribucionPie(archived.length, investigacion.length, indagacion.length, ps.length, ps.filter(p=>p.estado==="Pliego de cargos").length);
 
   // actividad reciente (compacta)
-  DB.all("historial").then(all=>{
-    all = all.filter(h=> scopeIds.has(h.processId));
-    all.sort((a,b)=> b.fecha.localeCompare(a.fecha));
+  sbClient.from("historial").select("*").order("fecha",{ascending:false}).limit(300).then(({data, error})=>{
+    if(error) throw error;
+    const all = (data||[]).map(h=>fromRow("historial",h)).filter(h=> scopeIds.has(h.processId));
     const el = document.getElementById("recent-activity");
     const top = all.slice(0,5);
     el.innerHTML = top.length? top.map(h=>{
@@ -740,11 +778,15 @@ async function renderKanban(){
       if(col.id==="__unassigned__" && currentAssignees.length===0) return;
       const p = STATE.processes.find(x=>x.id===id);
       try{
-        await sbClient.from("process_assignments").delete().eq("process_id", id);
+        // Primero se asigna y luego se quitan los demás: si algo falla, el proceso no queda sin responsable.
+        let del = sbClient.from("process_assignments").delete().eq("process_id", id);
         if(col.id!=="__unassigned__"){
-          const { error } = await sbClient.from("process_assignments").insert({process_id:id, user_id:col.id});
+          const { error } = await sbClient.from("process_assignments").upsert({process_id:id, user_id:col.id}, {onConflict:"process_id,user_id", ignoreDuplicates:true});
           if(error) throw error;
+          del = del.neq("user_id", col.id);
         }
+        const { error: delErr } = await del;
+        if(delErr) throw delErr;
         await logHistorial(id, col.id==="__unassigned__" ? "Proceso desasignado (kanban)" : `Proceso asignado a ${col.label} (kanban)`);
         toast("Asignación actualizada","ok");
         await refreshAll();
@@ -807,13 +849,17 @@ function makeFilterChip(label, key, options){
   }));
   return wrap;
 }
-document.addEventListener("click",()=> document.querySelectorAll(".chip-select .dd.open").forEach(d=>d.classList.remove("open")));
+document.addEventListener("click",(e)=>{ if(e.target.closest && e.target.closest(".dd")) return; document.querySelectorAll(".chip-select .dd.open").forEach(d=>d.classList.remove("open")); });
 
 function renderTable(){
   const tb = document.getElementById("table-toolbar");
+  // La barra se reconstruye en cada cambio: se recuerda el cursor del buscador y el menú abierto.
+  const act = document.activeElement;
+  const caret = (act && act.id==="table-search") ? [act.selectionStart, act.selectionEnd] : null;
+  const openIdx = [...tb.querySelectorAll(".dd")].findIndex(d=>d.classList.contains("open"));
   tb.innerHTML = "";
   const searchWrap = document.createElement("input");
-  searchWrap.type="text"; searchWrap.placeholder="Filtrar en esta vista..."; searchWrap.style.maxWidth="220px";
+  searchWrap.type="text"; searchWrap.id="table-search"; searchWrap.placeholder="Filtrar en esta vista..."; searchWrap.style.maxWidth="220px";
   searchWrap.value = STATE.search;
   searchWrap.addEventListener("input",(e)=>{ STATE.search=e.target.value; renderTable(); });
   tb.appendChild(searchWrap);
@@ -821,7 +867,6 @@ function renderTable(){
   tb.appendChild(makeFilterChip("Año","anio",uniqYears()));
   tb.appendChild(makeFilterChip("Prioridad","prioridad",["Alta","Media","Baja"]));
   const grow = document.createElement("div"); grow.className="flexgrow"; tb.appendChild(grow);
-  const colChip = makeFilterChip("Columnas","__cols__dummy" in STATE.filters?"__cols__dummy":"estado",[]); // placeholder unused
   const colsBtn = document.createElement("div"); colsBtn.className="chip-select";
   colsBtn.innerHTML = `<button>Columnas ▾</button><div class="dd">${TABLE_COLS.map(c=>`<label class="dd-item"><input type="checkbox" data-col="${c.key}" ${STATE.visibleCols[c.key]?"checked":""}> ${c.lbl}</label>`).join("")}</div>`;
   colsBtn.querySelector("button").addEventListener("click",(e)=>{e.stopPropagation(); colsBtn.querySelector(".dd").classList.toggle("open");});
@@ -833,6 +878,8 @@ function renderTable(){
   const exportBtn = document.createElement("button"); exportBtn.className="btn sm primary"; exportBtn.textContent="Exportar Excel (CSV)";
   exportBtn.addEventListener("click", exportTableCSV);
   tb.appendChild(exportBtn);
+  if(caret){ searchWrap.focus(); searchWrap.setSelectionRange(caret[0], caret[1]); }
+  if(openIdx>=0){ const dd = tb.querySelectorAll(".dd")[openIdx]; if(dd) dd.classList.add("open"); }
 
   const cols = TABLE_COLS.filter(c=>STATE.visibleCols[c.key]);
   const head = document.getElementById("table-head");
@@ -865,9 +912,10 @@ function renderTable(){
 function exportTableCSV(){
   const cols = TABLE_COLS.filter(c=>STATE.visibleCols[c.key]);
   const rows = filteredProcesses();
-  let csv = cols.map(c=>`"${c.lbl}"`).join(",")+"\n";
-  rows.forEach(p=>{ csv += cols.map(c=>`"${String(p[c.key]||"").replace(/"/g,'""')}"`).join(",")+"\n"; });
-  downloadBlob(csv, "text/csv;charset=utf-8", `lextracker_procesos_${todayStr()}.csv`);
+  // BOM + punto y coma: así Excel en español abre bien las tildes y separa las columnas.
+  let csv = "\uFEFF"+cols.map(c=>`"${c.lbl}"`).join(";")+"\r\n";
+  rows.forEach(p=>{ csv += cols.map(c=>`"${String(p[c.key]||"").replace(/"/g,'""')}"`).join(";")+"\r\n"; });
+  downloadBlob(csv, "text/csv;charset=utf-8", `ocid_procesos_${todayStr()}.csv`);
   toast("Exportado a CSV (compatible con Excel)","ok");
 }
 function downloadBlob(content, mime, filename){
@@ -880,8 +928,10 @@ function downloadBlob(content, mime, filename){
 /* ============================================================
    10. CALENDARIO
    ============================================================ */
-document.getElementById("cal-prev").addEventListener("click",()=>{ STATE.calDate.setMonth(STATE.calDate.getMonth()-1); renderCalendar(); });
-document.getElementById("cal-next").addEventListener("click",()=>{ STATE.calDate.setMonth(STATE.calDate.getMonth()+1); renderCalendar(); });
+// Siempre desde el día 1: con setMonth directo, el 31 de enero + 1 mes saltaba a marzo.
+function moveCalendar(delta){ const d = STATE.calDate; STATE.calDate = new Date(d.getFullYear(), d.getMonth()+delta, 1); }
+document.getElementById("cal-prev").addEventListener("click",()=>{ moveCalendar(-1); renderCalendar(); });
+document.getElementById("cal-next").addEventListener("click",()=>{ moveCalendar(1); renderCalendar(); });
 document.getElementById("cal-today").addEventListener("click",()=>{ STATE.calDate=new Date(); renderCalendar(); });
 
 async function renderCalendar(){
@@ -1028,7 +1078,15 @@ document.getElementById("btn-open-palette").addEventListener("click", openPalett
 paletteOverlay.addEventListener("click",(e)=>{ if(e.target===paletteOverlay) closePalette(); });
 document.addEventListener("keydown",(e)=>{
   if((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==="k"){ e.preventDefault(); openPalette(); }
-  if(e.key==="Escape"){ closePalette(); closeModal(); }
+  if(e.key==="Escape"){
+    // Solo cierra la ventana que está encima de todas.
+    if(paletteOverlay.classList.contains("open")) return closePalette();
+    const small = [...document.querySelectorAll(".small-modal-overlay")].pop();
+    if(small){ if(!small.dataset.locked) small.remove(); return; }
+    if(globalTasksOverlay.classList.contains("open")) return closeGlobalTasks();
+    if(docViewerOverlay.classList.contains("open")) return closeDocViewer();
+    closeModal();
+  }
 });
 paletteInput.addEventListener("input", ()=> renderPaletteResults(paletteInput.value));
 function renderPaletteResults(q){
@@ -1059,7 +1117,8 @@ async function openProcessModal(id){
   STATE.currentProcessId = id;
   STATE.currentTab = "resumen";
   STATE.resumenEditMode = false;
-  let p = id ? STATE.processes.find(x=>x.id===id) : emptyProcess();
+  const p = id ? STATE.processes.find(x=>x.id===id) : emptyProcess();
+  if(!p){ STATE.currentProcessId = null; toast("Ese proceso ya no existe o no tienes acceso","err"); return; }
   await renderProcessModal(p, id);
   modalOverlay.classList.add("open");
 }
@@ -1111,6 +1170,8 @@ async function renderProcessModal(p, id){
 }
 
 async function renderTabBody(p, id){
+  // Usar siempre la versión más reciente: "p" es la de cuando se abrió la ventana.
+  if(id) p = STATE.processes.find(x=>x.id===id) || p;
   const body = document.getElementById("modal-body");
   const isNew = !id;
   if(isNew){ body.innerHTML = resumenFormHTML(p); bindResumenForm(p, id); return; }
@@ -1234,12 +1295,15 @@ function bindResumenForm(p, id){
   function addMonthsToVencimiento(months){
     const baseStr = document.getElementById("f-fechaApertura").value || todayStr();
     const base = new Date(baseStr+"T00:00:00");
+    const dia = base.getDate();
     base.setMonth(base.getMonth()+months);
+    if(base.getDate()!==dia) base.setDate(0); // el mes destino no tiene ese día (30 nov + 3 meses): último día del mes
     document.getElementById("f-fechaVencimiento").value = ymd(base);
   }
   document.getElementById("f-venc-3m").addEventListener("click", ()=>addMonthsToVencimiento(3));
   document.getElementById("f-venc-6m").addEventListener("click", ()=>addMonthsToVencimiento(6));
-  document.getElementById("btn-save-process").addEventListener("click", async ()=>{
+  const saveBtn = document.getElementById("btn-save-process");
+  saveBtn.addEventListener("click", async ()=>{
     const val = k=>document.getElementById("f-"+k).value.trim();
     const updated = {
       ...p, radicado:val("radicado"),
@@ -1252,6 +1316,7 @@ function bindResumenForm(p, id){
     };
     FECHAS_FLUJO.forEach(f=>{ updated[f.key] = val(f.key) || null; });
     if(!updated.radicado){ toast("Ingresa al menos el radicado","err"); return; }
+    saveBtn.disabled = true; // evita crear el proceso dos veces con doble clic
     let autoArchived = false;
     if(updated.estado==="Inhibitorio"){
       updated.estado = "Archivado";
@@ -1281,36 +1346,42 @@ function bindResumenForm(p, id){
     }
     if(id){
       try{
-        await DB.put("processes", updated);
+        const campos = {};
+        ["radicado","investigado","quejoso","quejosoTipo","fechaApertura","fechaVencimiento","estado","prioridad","resumen","observaciones","motivoArchivo","actualizadoEn",
+          ...FECHAS_FLUJO.map(f=>f.key)].forEach(k=>{ if(updated[k]!==undefined) campos[k] = updated[k]; });
+        if(terminosAutoCompletados>0) campos.terminos = updated.terminos;
+        await DB.patch("processes", id, campos);
         let histMsg = autoArchived? "Estado marcado como Inhibitorio → proceso archivado automáticamente" : "Información general actualizada";
         if(terminosAutoCompletados>0) histMsg += ` (${terminosAutoCompletados} término(s) de la etapa anterior marcados como cumplidos automáticamente)`;
         await logHistorial(id, histMsg);
         toast(autoArchived? "Proceso archivado automáticamente (Inhibitorio)" : (terminosAutoCompletados>0? `Proceso guardado (${terminosAutoCompletados} término(s) vencidos de la etapa anterior se marcaron como cumplidos)` : "Proceso guardado"),"ok");
         await refreshAll();
         openProcessModal(id);
-      }catch(err){ toast("No se pudo guardar: "+(err.message||err),"err"); }
+      }catch(err){ toast("No se pudo guardar: "+(err.message||err),"err"); saveBtn.disabled = false; }
     } else {
       try{
-        const newId = await DB.add("processes", updated);
-        if(STATE.me && STATE.me.id){
-          try{
-            await sbClient.from("process_assignments").insert({process_id:newId, user_id:STATE.me.id});
-          }catch(assignErr){ /* no bloquea la creación del proceso si esto falla */ }
+        const newId = await createProcess(updated);
+        if(STATE.me.role==="admin"){ // a los demás usuarios se lo asigna la base de datos
+          const { error: asErr } = await sbClient.from("process_assignments").insert({process_id:newId, user_id:STATE.me.id});
+          if(asErr) console.error("No se pudo autoasignar el proceso", asErr);
         }
         await logHistorial(newId, autoArchived? "Proceso creado y archivado automáticamente (Inhibitorio)" : "Proceso creado");
         toast(autoArchived? "Proceso archivado automáticamente (Inhibitorio)" : "Proceso creado","ok");
         closeModal();
         await refreshAll();
-      }catch(err){ toast("No se pudo crear el proceso: "+(err.message||err),"err"); }
+      }catch(err){ toast("No se pudo crear el proceso: "+(err.message||err),"err"); saveBtn.disabled = false; }
     }
   });
 }
 async function deleteProcess(id){
   if(!confirm("¿Eliminar este proceso y toda su información asociada? Esta acción no se puede deshacer.")) return;
+  // Los archivos se borran aparte; lo demás (actuaciones, notas, tareas...) lo borra la base de datos en cascada.
+  const paths = (await DB.byIndex("documentos","processId",id)).map(d=>d.storage_path).filter(Boolean);
   await DB.del("processes", id);
-  const stores = ["actuaciones","documentos","personas","historial","notas_items","tareas"];
-  for(const s of stores){ const items = await DB.byIndex(s,"processId",id); for(const it of items) await DB.del(s, it.id); }
-  // (sin tabla "notas" legada en la nube — las notas viven en notas_items)
+  if(paths.length){
+    const { error } = await sbClient.storage.from(DOCS_BUCKET).remove(paths);
+    if(error) toast("El proceso se eliminó, pero algunos archivos no: "+error.message,"err");
+  }
   toast("Proceso eliminado","ok");
   closeModal();
   await refreshAll();
@@ -1401,19 +1472,26 @@ function openShareDialog(id){
 
 /* ---- Actuaciones (timeline) ---- */
 async function renderActuacionesTab(id){
-  const acts = (await DB.byIndex("actuaciones","processId",id)).sort((a,b)=>a.fecha.localeCompare(b.fecha));
+  const acts = (await DB.byIndex("actuaciones","processId",id)).sort((a,b)=>(a.fecha||"").localeCompare(b.fecha||""));
   const wrap = document.getElementById("tl-wrap");
   wrap.innerHTML = `
     <div style="display:flex;justify-content:flex-end;margin-bottom:14px;"><button class="btn sm primary" id="btn-add-act">+ Agregar actuación</button></div>
     <div class="timeline">${acts.length? acts.map(a=>{
-      const overdue = a.fecha < todayStr() && !a.completado;
+      const overdue = a.fecha && a.fecha < todayStr() && !a.completado;
       return `<div class="tl-item ${a.completado?'done':(overdue?'overdue':'')}"><div class="tl-dot"></div><div class="tl-card">
-        <div class="tl-top"><div class="tl-title">${esc(a.titulo)}</div><div style="display:flex;align-items:center;gap:8px;"><div class="tl-date">${fmtDate(a.fecha)}${a.hora?` · ${esc(a.hora)}`:""}</div><button class="btn sm ghost" data-del-act="${a.id}" title="Eliminar actuación">✕</button></div></div>
+        <div class="tl-top"><div class="tl-title">${esc(a.titulo)}</div><div style="display:flex;align-items:center;gap:8px;"><div class="tl-date">${fmtDate(a.fecha)}${a.hora?` · ${esc(a.hora)}`:""}</div><button class="btn sm ghost" data-toggle-act="${a.id}" title="${a.completado?"Volver a marcar como pendiente":"Marcar como cumplida (deja de generar avisos)"}">${a.completado?"↺ Pendiente":"✓ Cumplida"}</button><button class="btn sm ghost" data-del-act="${a.id}" title="Eliminar actuación">✕</button></div></div>
         <div class="tl-desc">${esc(a.descripcion||"")}</div>
         <div class="tl-meta"><span>👤 ${esc(a.responsable||"—")}</span>${a.documentoNombre?`<span>📎 ${esc(a.documentoNombre)}</span>`:""}</div>
       </div></div>`;
     }).join("") : `<div class="empty-hint">Aún no hay actuaciones registradas.</div>`}</div>`;
   document.getElementById("btn-add-act").addEventListener("click", ()=> openActuacionForm(id));
+  wrap.querySelectorAll("[data-toggle-act]").forEach(btn=> btn.addEventListener("click", async ()=>{
+    const a = acts.find(x=>x.id===Number(btn.dataset.toggleAct));
+    btn.disabled = true;
+    await DB.patch("actuaciones", a.id, { completado: !a.completado });
+    await logHistorial(id, `Actuación "${a.titulo}" marcada como ${a.completado?"pendiente":"cumplida"}`);
+    await renderActuacionesTab(id);
+  }));
   wrap.querySelectorAll("[data-del-act]").forEach(btn=> btn.addEventListener("click", async ()=>{
     if(!confirm("¿Eliminar esta actuación del calendario? Esta acción no se puede deshacer.")) return;
     const actId = Number(btn.dataset.delAct);
@@ -1448,11 +1526,12 @@ function openActuacionForm(id){
   return overlay;
 }
 function smallModal(title, bodyHTML, opts = {}){
-  const ov = document.createElement("div"); ov.id="modal-overlay"; ov.className="open";
+  const ov = document.createElement("div"); ov.className="small-modal-overlay open";
   ov.style.cssText="position:fixed;inset:0;background:rgba(10,12,16,.5);display:flex;align-items:center;justify-content:center;z-index:250;padding:24px;";
   ov.innerHTML = `<div class="modal small"><div class="modal-head"><h2>${esc(title)}</h2><button class="btn sm ghost close-x" id="sm-close">✕</button></div><div class="modal-body">${bodyHTML}</div></div>`;
   document.body.appendChild(ov);
   if(opts.locked){
+    ov.dataset.locked = "1";
     ov.querySelector("#sm-close").remove();
   } else {
     ov.querySelector("#sm-close").addEventListener("click", ()=>ov.remove());
@@ -1679,7 +1758,7 @@ async function renderPersonasTab(id){
       await renderPersonasTab(id);
     });
   });
-  wrap.querySelectorAll("[data-del-per]").forEach(btn=> btn.addEventListener("click", async ()=>{ await DB.del("personas", Number(btn.dataset.delPer)); await renderPersonasTab(id); }));
+  wrap.querySelectorAll("[data-del-per]").forEach(btn=> btn.addEventListener("click", async ()=>{ if(!confirm("¿Eliminar esta persona del proceso?")) return; await DB.del("personas", Number(btn.dataset.delPer)); await logHistorial(id, "Persona eliminada"); await renderPersonasTab(id); }));
 }
 
 /* ---- Términos ---- */
@@ -1728,25 +1807,35 @@ function renderTerminosTab(p, id){
     const start = document.getElementById("t-inicio").value;
     if(!start || !dias){ toast("Completa fecha de inicio y días","err"); return; }
     const due = ymd(addBusinessDays(new Date(start+"T00:00:00"), dias));
-    p.terminos = p.terminos||[];
-    p.terminos.push({nombre, fechaInicio:start, dias, fechaVence:due, cumplido:false});
-    p.actualizadoEn = new Date().toISOString();
-    await DB.put("processes", p);
-    await logHistorial(id, `Término agregado: ${nombre} (vence ${fmtDate(due)})`);
+    await saveTerminos(ts=>{ ts.push({nombre, fechaInicio:start, dias, fechaVence:due, cumplido:false}); },
+      `Término agregado: ${nombre} (vence ${fmtDate(due)})`);
     toast("Término agregado","ok");
-    await refreshAll();
-    const fresh = STATE.processes.find(x=>x.id===id);
-    renderTerminosTab(fresh, id);
   });
+  // Lee la lista actual del servidor, aplica el cambio y guarda solo los términos,
+  // para no borrar lo que otro usuario (o el servidor de alertas) haya escrito.
+  async function saveTerminos(change, histMsg){
+    const actual = await DB.get("processes", id);
+    if(!actual) throw new Error("Ese proceso ya no existe o no tienes acceso.");
+    const ts = [...(actual.terminos||[])];
+    change(ts);
+    await DB.patch("processes", id, { terminos:ts, actualizadoEn:new Date().toISOString() });
+    await logHistorial(id, histMsg);
+    await refreshAll();
+    if(document.getElementById("term-wrap")) renderTerminosTab(STATE.processes.find(x=>x.id===id) || p, id);
+  }
+  function locate(ts, t){
+    const k = ts.findIndex(x=> x.nombre===t.nombre && x.fechaVence===t.fechaVence && x.fechaInicio===t.fechaInicio && !!x.cumplido===!!t.cumplido);
+    if(k<0) throw new Error("Otro usuario cambió este término. Vuelve a abrir el proceso.");
+    return k;
+  }
   wrap.querySelectorAll("[data-done]").forEach(btn=> btn.addEventListener("click", async ()=>{
-    p.terminos[Number(btn.dataset.done)].cumplido = true;
-    await DB.put("processes", p); await refreshAll();
-    const fresh = STATE.processes.find(x=>x.id===id); renderTerminosTab(fresh, id);
+    const t = terms[Number(btn.dataset.done)];
+    await saveTerminos(ts=>{ const k = locate(ts,t); ts[k] = { ...ts[k], cumplido:true }; }, `Término cumplido: ${t.nombre} (vencía ${fmtDate(t.fechaVence)})`);
   }));
   wrap.querySelectorAll("[data-remove]").forEach(btn=> btn.addEventListener("click", async ()=>{
-    p.terminos.splice(Number(btn.dataset.remove),1);
-    await DB.put("processes", p); await refreshAll();
-    const fresh = STATE.processes.find(x=>x.id===id); renderTerminosTab(fresh, id);
+    const t = terms[Number(btn.dataset.remove)];
+    if(!confirm(`¿Eliminar el término "${t.nombre}"?`)) return;
+    await saveTerminos(ts=>{ ts.splice(locate(ts,t),1); }, `Término eliminado: ${t.nombre} (vencía ${fmtDate(t.fechaVence)})`);
   }));
 }
 
@@ -1912,25 +2001,45 @@ async function getWhatsappConfig(){
   return rec ? rec.value : null;
 }
 
+// Estado del último envío automático, para que un fallo del programador no pase inadvertido.
+async function alertsStatusHTML(){
+  const rec = await DB.get("meta","alertsState").catch(()=>null);
+  const st = rec && rec.value;
+  const box = (color, html)=> `<div style="padding:9px 12px;border:1px solid ${color};border-radius:10px;font-size:12.5px;line-height:1.5;margin-bottom:14px;">${html}</div>`;
+  if(!st || (!st.lastRun && !st.lastAttempt)) return box("var(--danger)", "⚠️ <b>El envío automático todavía no se ha ejecutado ni una vez.</b> Si ya pasó la hora configurada, revisa el programador en Supabase.");
+  const canales = [["WhatsApp",st.whatsapp],["Telegram",st.telegram]].filter(([,c])=>c && c.attempted)
+    .map(([n,c])=> c.ok ? `${n} ✓` : `${n} ✗ (${esc(c.detail||"error")})`);
+  if(st.push && (st.push.delivered || st.push.failed)) canales.push(`App: ${Number(st.push.delivered)||0} enviadas${st.push.failed?`, ${Number(st.push.failed)} con error`:""}`);
+  const atraso = !st.lastRun || businessDaysBetween(new Date(st.lastRun+"T00:00:00"), new Date(todayStr()+"T00:00:00"))>1;
+  return box(atraso?"var(--danger)":"var(--border)", `${atraso?"⚠️":"✅"} Última revisión automática completa: <b>${st.lastRun?esc(fmtDate(st.lastRun)):"ninguna"}</b>${canales.length?`<br>Último envío: ${canales.join(" · ")}`:""}`);
+}
+function runNowSummary(d){
+  if(!d.items) return { msg: d.message || "No hay alertas pendientes por enviar", kind:"ok" };
+  const canal = (n,c)=> c && c.attempted ? (c.ok ? `${n} ✓` : `${n} ✗${c.detail?" ("+c.detail+")":""}`) : null;
+  const partes = [canal("WhatsApp",d.whatsapp), canal("Telegram",d.telegram), d.push ? `notificaciones: ${d.push.delivered} enviadas` : null].filter(Boolean);
+  return { msg:`${d.items} alerta(s) — ${partes.join(" · ")}`, kind: d.delivered>0 ? "ok" : "err" };
+}
+
 /* ---- Configuración de WhatsApp (solo administrador) ---- */
 document.getElementById("btn-whatsapp-config").addEventListener("click", async ()=>{
-  const cfg = (await getWhatsappConfig()) || {phone:"3158501046", apikey:"", enabled:false, hora:8};
+  const cfg = (await getWhatsappConfig()) || {phone:"", apikey:"", enabled:false, hora:8};
   const hora = Number.isInteger(cfg.hora) ? cfg.hora : 8;
   const horaOpts = Array.from({length:24},(_,h)=>{
     const h12 = h%12===0 ? 12 : h%12;
     return `<option value="${h}" ${h===hora?"selected":""}>${h12}:00 ${h<12?"a. m.":"p. m."}</option>`;
   }).join("");
   const overlay = smallModal("Alertas automáticas", `
+    ${await alertsStatusHTML()}
     <div style="font-size:12px;color:var(--text-muted);line-height:1.6;margin-bottom:14px;">
       Cada día, a la hora que elijas (hora de Colombia), el servidor envía <b>un WhatsApp</b> con los procesos que vencen
-      en <b>7, 3 y 1 día</b>, y el <b>mismo día</b> del vencimiento (o que ya vencieron sin aviso). Funciona aunque nadie tenga la página abierta.
+      en <b>7, 3 y 1 día hábil</b>, y el <b>mismo día</b> del vencimiento (o que ya vencieron sin aviso). Funciona aunque nadie tenga la página abierta.
       La misma hora se usa para las notificaciones de la app.<br><br>
       <b>Cómo obtener tu API key de CallMeBot (gratis):</b><br>
       1. Guarda el contacto <b>+34 694 29 84 96</b> en tu WhatsApp.<br>
       2. Desde tu número, envíale: <i>"I allow callmebot to send me messages"</i>.<br>
       3. Te responderá con tu API key — cópiala aquí abajo.
     </div>
-    <div class="field"><label class="field-label">Número de WhatsApp que recibe las alertas</label><input type="text" id="wa-phone" value="${esc(cfg.phone)}" placeholder="3158501046"></div>
+    <div class="field"><label class="field-label">Número de WhatsApp que recibe las alertas</label><input type="text" id="wa-phone" value="${esc(cfg.phone)}" placeholder="Ej: 3001234567"></div>
     <div class="field"><label class="field-label">API key de CallMeBot</label><input type="text" id="wa-apikey" value="${esc(cfg.apikey)}" placeholder="Ej: 123456"></div>
     <div class="field"><label class="field-label">Hora de envío diario</label><select id="wa-hora">${horaOpts}</select></div>
     <div class="field" style="display:flex;align-items:center;gap:8px;">
@@ -1983,11 +2092,8 @@ document.getElementById("btn-whatsapp-config").addEventListener("click", async (
       toast("Revisando vencimientos...","ok");
       const r = await callAlertsFn("run_now");
       if(!r.ok){ toast("No se pudo ejecutar: "+r.message,"err"); return; }
-      const d = r.data || {};
-      if(!d.items){ toast(d.message || "No hay alertas pendientes por enviar","ok"); return; }
-      const wa = d.whatsapp && d.whatsapp.ok ? "WhatsApp ✓" : "WhatsApp ✗"+(d.whatsapp && d.whatsapp.detail ? " ("+d.whatsapp.detail+")" : "");
-      const pu = d.push ? `notificaciones: ${d.push.delivered} enviadas` : "";
-      toast(`${d.items} alerta(s) — ${wa}${pu?" · "+pu:""}`, d.delivered>0?"ok":"err");
+      const res = runNowSummary(r.data||{});
+      toast(res.msg, res.kind);
     }catch(err){ toast("Error: "+(err.message||err),"err"); }
   });
 });
@@ -1997,6 +2103,7 @@ document.getElementById("btn-telegram-config").addEventListener("click", async (
   const rec = await DB.get("meta","telegramConfig").catch(()=>null);
   const cfg = (rec && rec.value) || {chatId:"", enabled:false, hora:8};
   const overlay = smallModal("Alertas por Telegram", `
+    ${await alertsStatusHTML()}
     <div style="font-size:12px;color:var(--text-muted);line-height:1.6;margin-bottom:14px;">
       Cada día, a la hora configurada (hora de Colombia), el bot te escribe los términos que vencen en <b>7, 3 y 1 día hábil</b>,
       el <b>mismo día</b>, y los ya vencidos.<br><br>
@@ -2028,17 +2135,6 @@ document.getElementById("btn-telegram-config").addEventListener("click", async (
     await DB.put("meta",{key:"telegramConfig", value:v});
     return v;
   }
-  async function callTg(action){
-    const { data, error } = await sbClient.functions.invoke(ALERTS_FN, { body:{ action } });
-    if(!error) return { ok:true, data };
-    let msg = error.message || "Error desconocido";
-    try{
-      const ctx = error.context;
-      if(ctx && ctx.status===404) msg = "La función 'daily-alerts' no está desplegada (o aún no incluye Telegram): despliega la versión nueva.";
-      else if(ctx && typeof ctx.json==="function"){ const j = await ctx.json(); if(j && (j.error||j.detail)) msg = j.error||j.detail; }
-    }catch(e){}
-    return { ok:false, message:msg };
-  }
   overlay.querySelector("#tg-cancel").addEventListener("click", ()=>overlay.remove());
   overlay.querySelector("#tg-save").addEventListener("click", async ()=>{
     try{ if(await saveForm()){ toast("Configuración guardada","ok"); overlay.remove(); } }
@@ -2047,17 +2143,17 @@ document.getElementById("btn-telegram-config").addEventListener("click", async (
   overlay.querySelector("#tg-test").addEventListener("click", async ()=>{
     try{
       const v = await saveForm(); if(!v) return;
-      const r = await callTg("test_telegram");
+      const r = await callAlertsFn("test_telegram");
       toast(r.ok ? "Prueba enviada: revisa Telegram" : "No se pudo enviar: "+r.message, r.ok?"ok":"err");
     }catch(err){ toast("Error: "+(err.message||err),"err"); }
   });
   overlay.querySelector("#tg-run").addEventListener("click", async ()=>{
     try{
       const v = await saveForm(); if(!v) return;
-      const r = await callTg("run_now");
+      const r = await callAlertsFn("run_now");
       if(!r.ok){ toast("No se pudo ejecutar: "+r.message,"err"); return; }
-      const d = r.data||{};
-      toast(d.items ? `${d.items} alerta(s) enviadas a Telegram` : (d.message||"No hay alertas pendientes"), "ok");
+      const res = runNowSummary(r.data||{});
+      toast(res.msg, res.kind);
     }catch(err){ toast("Error: "+(err.message||err),"err"); }
   });
 });
@@ -2084,6 +2180,10 @@ async function enablePush(){
       ? "Las notificaciones están bloqueadas en este navegador. Actívalas desde el candado junto a la dirección (Configuración del sitio)."
       : "No se concedió el permiso de notificaciones.");
   }
+  await registerPushDevice();
+}
+// Deja este dispositivo suscrito con las claves actuales y registrado a nombre del usuario en sesión.
+async function registerPushDevice(){
   const r = await callAlertsFn("public_key");
   if(!r.ok) throw new Error(r.message);
   const publicKey = r.data && r.data.publicKey;
@@ -2104,13 +2204,23 @@ async function enablePush(){
   });
   if(error) throw new Error("No se pudo registrar este dispositivo: "+error.message);
 }
+// Al entrar: si este dispositivo ya tenía notificaciones activadas, renueva su registro. Los navegadores
+// cambian la suscripción de vez en cuando y sin esto dejaba de recibir avisos aunque dijera "activadas".
+async function syncPushSubscription(){
+  try{
+    if(!pushSupported() || Notification.permission!=="granted") return;
+    const reg = await getSwReg();
+    if(await reg.pushManager.getSubscription()) await registerPushDevice();
+  }catch(err){ console.warn("No se pudo renovar el registro de notificaciones:", err); }
+}
 async function disablePush(){
   const reg = await getSwReg();
   const sub = await reg.pushManager.getSubscription();
   if(sub){
     const endpoint = sub.endpoint;
+    const { error } = await sbClient.from("push_subscriptions").delete().eq("endpoint", endpoint);
+    if(error) throw error;
     await sub.unsubscribe();
-    await sbClient.from("push_subscriptions").delete().eq("endpoint", endpoint);
   }
 }
 
@@ -2132,7 +2242,7 @@ document.getElementById("btn-push-config").addEventListener("click", async ()=>{
     const perm = Notification.permission;
     body.innerHTML = `
       <p style="font-size:12.5px;color:var(--text-muted);line-height:1.6;margin-top:0;">
-        Recibe un aviso en este dispositivo cuando tengas procesos que vencen en <b>7, 3 y 1 día</b> o el <b>mismo día</b>, a la hora configurada,
+        Recibe un aviso en este dispositivo cuando tengas procesos que vencen en <b>7, 3 y 1 día hábil</b> o el <b>mismo día</b>, a la hora configurada,
         <b>aunque la página esté cerrada</b>. Actívalo en cada dispositivo donde quieras recibirlo.
       </p>
       <div style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;font-size:13px;margin-bottom:14px;">
@@ -2173,14 +2283,14 @@ document.getElementById("btn-push-config").addEventListener("click", async ()=>{
 document.getElementById("btn-export-exec").addEventListener("click", ()=>{
   const ps = STATE.processes;
   const archivados = ps.filter(p=>p.estado==="Archivado").length;
-  let txt = `RESUMEN EJECUTIVO — LEXTRACKER\nGenerado: ${new Date().toLocaleString("es-CO")}\n\n`;
+  let txt = `RESUMEN EJECUTIVO — OCID PROCESOS\nGenerado: ${new Date().toLocaleString("es-CO")}\n\n`;
   txt += `Total de procesos: ${ps.length}\nActivos: ${ps.length-archivados}\nArchivados: ${archivados}\n\n`;
   txt += `PROCESOS CON TÉRMINOS VENCIDOS:\n`;
   ps.forEach(p=>{ getOverdueTerms(p).forEach(t=> txt+= ` - ${p.radicado||"(sin radicado)"} | ${t.nombre} | venció ${fmtDate(t.fechaVence)}\n`); });
   txt += `\nPROCESOS POR ESTADO:\n`;
   const byEstado={}; ps.forEach(p=> byEstado[p.estado]=(byEstado[p.estado]||0)+1);
   Object.entries(byEstado).forEach(([k,v])=> txt += ` - ${k}: ${v}\n`);
-  downloadBlob(txt,"text/plain;charset=utf-8",`lextracker_resumen_${todayStr()}.txt`);
+  downloadBlob(txt,"text/plain;charset=utf-8",`ocid_resumen_${todayStr()}.txt`);
   toast("Resumen ejecutivo descargado","ok");
 });
 
@@ -2204,10 +2314,11 @@ async function init(){
   } else {
     document.getElementById("sb-user-email").textContent = session.user.email;
     await loadMyProfile();
-  initDashScope();
+    initDashScope();
     wireRealtimeSync();
-    await refreshAll();
+    syncPushSubscription();
     if(RECOVERY_MODE) openPasswordDialog({ recovery:true });
+    refreshAll(); // si falla (p. ej. sin internet) se avisa, pero el resto de la app sigue arrancando
   }
   // Service worker: necesario para recibir notificaciones aunque la página esté cerrada
   if("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(()=>{});
