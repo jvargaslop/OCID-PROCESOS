@@ -135,7 +135,7 @@ td[data-k=radicado]{font-weight:700;white-space:nowrap;} td[data-k=fechaApertura
 
 /* ---------- página del proceso ---------- */
 .volver{border:0;background:none;padding:6px 0;margin:-14px 0 8px;font-weight:600;color:var(--text-2);} .volver:hover{text-decoration:underline;}
-.caso-tit{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;flex-wrap:wrap;} .caso-tit h1{font-size:36px;overflow-wrap:anywhere;} .caso-tit p{font-size:19px;color:var(--text-2);} .caso-acc{display:flex;gap:8px;}
+.caso-tit{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;flex-wrap:wrap;} .caso-tit h1{font-size:36px;overflow-wrap:anywhere;} .caso-tit p{font-size:19px;color:var(--text-2);} .caso-acc{display:flex;gap:8px;flex-wrap:wrap;}
 #caso-cab>.aviso{margin-top:14px;}
 .caso-paso{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;padding:16px 0 26px;border-bottom:1px solid var(--border);margin-bottom:28px;} .caso-paso>div{display:flex;gap:8px;}
 .plazo b{font-size:20px;display:block;} .plazo span{color:var(--text-muted);} .plazo.red b{color:var(--danger);} .plazo.yellow b{color:var(--warning);}
@@ -194,3 +194,9 @@ td[data-k=radicado]{font-weight:700;white-space:nowrap;} td[data-k=fechaApertura
   .toast-wrap{bottom:80px;}
 }
 @media (prefers-reduced-motion:reduce){ *,*::before,*::after{animation-duration:.01ms !important;transition-duration:.01ms !important;} }
+
+/* Crear documento */
+.cd-grupo{border:1px solid var(--border);border-radius:8px;padding:12px;margin:0 0 16px;min-width:0;} .cd-grupo legend{font-weight:600;font-size:15px;padding:0 6px;}
+.cd-persona{display:grid;gap:8px;margin-bottom:12px;} .cd-grupo .fila select,.cd-firmas .fila select{width:auto;flex:none;}
+.cd-firmas{border-top:1px solid var(--border);padding-top:12px;} .cd-firmas summary{font-weight:600;cursor:pointer;min-height:44px;display:flex;align-items:center;}
+#cd-campos textarea{width:100%;}

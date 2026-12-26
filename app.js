@@ -1385,10 +1385,11 @@ function renderCaso(){
     : `<p class="plazo yellow"><b>Sin fecha de vencimiento</b><span>No habrá alertas de este plazo</span></p>`;
   document.getElementById("caso-cab").innerHTML = `
     <div class="caso-tit"><div><h1>${esc(p.radicado||"(sin radicado)")}</h1><p>${esc(p.investigado||"Sin investigado")}</p></div>
-      <div class="caso-acc"><button class="btn" id="btn-edit-process">Editar datos</button><button class="btn" id="btn-share-process">Compartir</button></div></div>
+      <div class="caso-acc"><button class="btn" id="btn-crear-doc">Crear documento</button><button class="btn" id="btn-edit-process">Editar datos</button><button class="btn" id="btn-share-process">Compartir</button></div></div>
     ${etapaIdx(p)<0?`<p class="aviso">Estado actual: ${esc(etapaLabel(p))}.</p>`:""}
     ${rutaGrande(p)}
     <div class="caso-paso">${plazo}<div>${abierto?`<button class="btn" id="caso-fecha">${p.fechaVencimiento?"Cambiar fecha":"Poner fecha"}</button>`:""}<button class="btn primary" id="caso-avanzar">${abierto?"Avanzar etapa":"Reabrir proceso"}</button></div></div>`;
+  document.getElementById("btn-crear-doc").addEventListener("click",()=> openCrearDocumento(id));
   document.getElementById("btn-edit-process").addEventListener("click",()=> openProcessForm(id));
   document.getElementById("btn-share-process").addEventListener("click",()=> openShareDialog(id));
   document.getElementById("caso-fecha")?.addEventListener("click",()=> openVencimiento(id));
@@ -1691,6 +1692,80 @@ function smallModal(title, bodyHTML, opts = {}){
     ov.addEventListener("click",(e)=>{ if(e.target===ov) ov.remove(); });
   }
   return ov;
+}
+
+/* ---- Crear documento: borrador de Word desde una plantilla (plantillas.js) ---- */
+const FIRMAS_KEY = "ocid-doc-firmas"; // nombres de quienes firman: solo en este navegador
+async function openCrearDocumento(id){
+  const p = STATE.processes.find(x=>x.id===id); if(!p) return;
+  const personas = await DB.byIndex("personas","processId",id);
+  if(STATE.currentProcessId!==id) return;
+  const { TIPOS, TIPO_POR_ESTADO, SIN_IDENTIFICAR, crear } = Plantillas;
+  let firmas = {}; try{ firmas = JSON.parse(localStorage.getItem(FIRMAS_KEY)) || {}; }catch(e){}
+  const deRol = rol => personas.filter(x=>x.rol===rol);
+  let invs = deRol("Investigado").map(x=>({ trat:"x", nombre:x.nombre||"", documento:x.documento||"", cargo:"" }));
+  if(!invs.length) invs = [{ trat:"x", nombre:SIN_IDENTIFICAR.test(p.investigado||"") ? "" : (p.investigado||""), documento:"", cargo:"" }];
+  const vals = {}, tocados = new Set(), grupos = [...new Set(Object.values(TIPOS).map(t=>t.g))];
+  const trat = (attr, v, label) => `<select ${attr} aria-label="${label}"><option value="x">Señor(a)</option><option value="f" ${v==="f"?"selected":""}>Señora</option><option value="m" ${v==="m"?"selected":""}>Señor</option></select>`;
+  const firma = (k,l,ph) => `<div class="field"><label class="field-label" for="cd-f-${k}">${l}</label><input type="text" id="cd-f-${k}" data-firma="${k}" value="${esc(firmas[k]||"")}" placeholder="${ph}"></div>`;
+  const ov = smallModal("Crear documento", `
+    <div class="field"><label class="field-label" for="cd-tipo">Documento</label><select id="cd-tipo">${grupos.map(g=>`<optgroup label="${g}">${Object.entries(TIPOS).filter(([,t])=>t.g===g).map(([k,t])=>`<option value="${k}">${t.n}</option>`).join("")}</optgroup>`).join("")}</select></div>
+    <p class="ayuda">Llena lo que tengas. Lo que dejes vacío sale en amarillo en Word para completarlo allí.</p>
+    <div class="field"><label class="field-label" for="cd-fecha">Fecha del documento</label><input type="date" id="cd-fecha" value="${todayStr()}"></div>
+    <fieldset class="cd-grupo" id="cd-invs"><legend>Persona investigada</legend><div id="cd-inv-lista"></div><button type="button" class="btn sm" id="cd-inv-mas">+ Otra persona</button></fieldset>
+    <fieldset class="cd-grupo" id="cd-quejoso"><legend>${p.quejosoTipo==="Informante"?"Informante":"Quejoso"}</legend><div class="fila">${trat('id="cd-q-trat"',"x","Tratamiento")}<input type="text" id="cd-q-nombre" aria-label="Nombre" value="${esc(p.quejoso||"")}"></div></fieldset>
+    <div id="cd-campos"></div>
+    <details class="cd-firmas" ${firmas.jefe?"":"open"}><summary>Firmas</summary>
+      <div class="field"><label class="field-label" for="cd-f-jefe">Jefe de la Oficina</label><div class="fila"><select data-firma="jefeTrat" aria-label="Artículo"><option value="m">el Jefe</option><option value="f" ${firmas.jefeTrat==="f"?"selected":""}>la Jefe</option></select><input type="text" id="cd-f-jefe" data-firma="jefe" value="${esc(firmas.jefe||"")}" placeholder="Nombre completo"></div></div>
+      ${firma("comisionado","A quién se comisiona para las pruebas","Nombre y cargo")}${firma("proyecto","Proyectó","Nombre y cargo")}${firma("reviso","Revisó","Nombre y cargo")}
+      <p class="ayuda">Se recuerdan solo en este navegador.</p></details>
+    <div class="acciones"><button class="btn" id="cd-cancel">Cancelar</button><button class="btn primary" id="cd-crear">Descargar Word</button></div>`, {locked:true});
+  const $ = s=> ov.querySelector(s);
+  const pintarInvs = ()=>{
+    $("#cd-inv-lista").innerHTML = invs.map((v,i)=>`<div class="cd-persona" data-i="${i}"><div class="fila">${trat('data-c="trat"',v.trat,"Tratamiento")}<input type="text" data-c="nombre" aria-label="Nombre" placeholder="Nombre" value="${esc(v.nombre)}">${invs.length>1?`<button type="button" class="btn sm ghost" data-quitar aria-label="Quitar a ${esc(v.nombre||"esta persona")}">✕</button>`:""}</div>
+      <div class="fila"><input type="text" data-c="documento" aria-label="Cédula" placeholder="Cédula" value="${esc(v.documento)}"><input type="text" data-c="cargo" aria-label="Cargo, código y grado" placeholder="Cargo, código y grado" value="${esc(v.cargo)}"></div></div>`).join("");
+    ov.querySelectorAll(".cd-persona").forEach(el=>{
+      const i = Number(el.dataset.i);
+      el.querySelectorAll("[data-c]").forEach(inp=> inp.addEventListener("input",()=>{ invs[i][inp.dataset.c] = inp.value; }));
+      el.querySelector("[data-quitar]")?.addEventListener("click",()=>{ invs.splice(i,1); pintarInvs(); });
+    });
+  };
+  const inicial = c => { const [rol,k] = c.per||[]; return (rol && (deRol(rol)[0]||{})[k]) || (c.v && c.v(p)) || ""; };
+  const pintarCampos = ()=>{
+    const T = TIPOS[$("#cd-tipo").value];
+    $("#cd-invs").classList.toggle("hidden", !!T.sinInv);
+    $("#cd-inv-mas").classList.toggle("hidden", !!T.uno);
+    $("#cd-quejoso").classList.toggle("hidden", !(T.asunto || T.quejoso));
+    $("#cd-campos").innerHTML = T.campos.map(c=>{
+      const k = c.k, v = tocados.has(k) ? vals[k] : inicial(c), at = `id="cd-${k}" data-k="${k}"`;
+      const ctl = c.t==="sel" ? `<select ${at}>${c.elegir?'<option value="">Elegir…</option>':""}${c.o.map(o=>`<option ${o===v?"selected":""}>${esc(o)}</option>`).join("")}</select>`
+        : c.t==="area"||c.t==="lista" ? `<textarea ${at} rows="${c.t==="lista"?3:4}">${esc(v)}</textarea>`
+        : `<input type="${c.t||"text"}" ${at} value="${esc(v)}" placeholder="${esc(c.ph||"")}">`;
+      return `<div class="field"><label class="field-label" for="cd-${k}">${esc(c.l)}</label>${ctl}</div>`;
+    }).join("");
+    ov.querySelectorAll("[data-k]").forEach(el=> el.addEventListener("input",()=>{ vals[el.dataset.k] = el.value; tocados.add(el.dataset.k); }));
+  };
+  $("#cd-tipo").value = TIPO_POR_ESTADO[p.estado] || "pruebas";
+  pintarInvs(); pintarCampos();
+  $("#cd-tipo").addEventListener("change", pintarCampos);
+  $("#cd-inv-mas").addEventListener("click",()=>{ invs.push({trat:"x",nombre:"",documento:"",cargo:""}); pintarInvs(); ov.querySelector(".cd-persona:last-child [data-c=nombre]").focus(); });
+  $("#cd-cancel").addEventListener("click",()=>{ if(!tocados.size || confirm("¿Cerrar sin crear el documento? Se pierde lo que escribiste.")) ov.remove(); });
+  $("#cd-crear").addEventListener("click", async ()=>{
+    const tipo = $("#cd-tipo").value, T = TIPOS[tipo], btn = $("#cd-crear"), campos = {};
+    ov.querySelectorAll("[data-k]").forEach(el=>{ campos[el.dataset.k] = el.value; });
+    ov.querySelectorAll("[data-firma]").forEach(el=>{ firmas[el.dataset.firma] = el.value.trim(); });
+    try{ localStorage.setItem(FIRMAS_KEY, JSON.stringify(firmas)); }catch(e){}
+    btn.disabled = true;
+    try{
+      const { blob, nombre, huecos } = await crear(tipo, { radicado:p.radicado, fecha:$("#cd-fecha").value, fechaInforme:p.fechaInforme, campos, firmas,
+        investigados: T.uno ? invs.slice(0,1) : invs, quejoso:{ trat:$("#cd-q-trat").value, nombre:$("#cd-q-nombre").value, tipo:p.quejosoTipo } });
+      downloadBlob(blob, blob.type, nombre);
+      ov.remove();
+      toast(huecos ? `Borrador descargado. Revisa en Word ${huecos===1?"el texto":"los "+huecos+" textos"} en amarillo.` : "Borrador descargado. Revísalo antes de firmar.","ok");
+    }catch(err){ btn.disabled = false; toast("No se pudo crear el documento: "+err.message,"err"); return; }
+    await logHistorial(id, `Borrador creado: ${T.n}`);
+    if(STATE.currentProcessId===id) renderHistorialTab(id);
+  });
 }
 
 /* ---- Documentos ---- */
