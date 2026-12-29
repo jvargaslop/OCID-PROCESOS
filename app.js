@@ -774,7 +774,7 @@ function fechaBloque(f){
 }
 function itemHTML(it, i, enCaso){
   const nt = it.t && it.t.notif && !it.t.cumplido ? it.t : null, t = nt ? notifInfo(nt) : tiempoDe(it), cierre = {termino:"Cumplido", actuacion:"Hecha", tarea:"Hecha"}[it.tipo];
-  const sub = enCaso ? TIPO[it.tipo]+(it.a && it.a.responsable?`, a cargo de ${it.a.responsable}`:"") : `${it.p.radicado||"(sin radicado)"}, ${it.p.investigado||"sin investigado"}`;
+  const sub = enCaso ? TIPO[it.tipo]+(it.a && it.a.responsable?`, a cargo de ${it.a.responsable}`:"") : `${it.p.radicado||"(sin radicado)"}, ${nt && nt.notif.quien ? `falta ${nt.notif.quien}` : it.p.investigado||"sin investigado"}`;
   return `<li class="item ${t.kind}" data-tipo="${it.tipo}">
     ${fechaBloque(it.fecha)}
     ${enCaso ? `<div class="item-main"><b>${esc(it.titulo)}</b><span>${esc(sub)}</span>${it.a && it.a.descripcion?`<span>${esc(it.a.descripcion)}</span>`:""}</div>`
@@ -914,7 +914,7 @@ function pistaHTML(t){
 function notifHTML(t, i){
   const f = notifInfo(t), d = decisionDe(t);
   return `<li class="notif ${f.kind}">
-    <div class="item-main"><b>${esc(d.corto)}</b><span>Decisión del ${fmtDate(t.notif.fAuto)}</span></div>
+    <div class="item-main"><b>${esc(d.corto)}</b><span>Decisión del ${fmtDate(t.notif.fAuto)}${t.notif.quien?`. Falta ${esc(t.notif.quien)}`:""}</span></div>
     ${pistaHTML(t)}
     <span class="tiempo">${esc(f.txt)}</span>
     <span class="item-acc">${t.notif.fFija || tocaEdicto(t)?`<button class="btn sm" data-edicto-doc="${i}">Hacer el edicto</button>`:""}<button class="btn sm ${f.kind==="red"?"primary":"fuerte"}" data-notif="${i}">${f.btn}</button><button class="btn sm ghost" data-notif-quitar="${i}" aria-label="Quitar el control de ${esc(d.corto)}">✕</button></span>
@@ -957,6 +957,7 @@ function openNotifNueva(id){
   const ov = smallModal(`${p.radicado}: controlar notificación`, `
     <div class="field"><label class="field-label" for="nn-dec">Decisión que se notifica</label><select id="nn-dec">${DECISIONES.map(d=>`<option value="${d.n}" ${d.n===sug.n?"selected":""}>${d.corto}</option>`).join("")}</select><p class="ayuda" id="nn-ley"></p></div>
     <div class="field"><label class="field-label" for="nn-fauto">Fecha de la decisión</label><input type="date" id="nn-fauto" max="${todayStr()}" value="${(sug.fecha && p[sug.fecha])||""}"></div>
+    <div class="field"><label class="field-label" for="nn-quien">¿A quién falta notificar? (opcional)</label><input type="text" id="nn-quien" maxlength="120" placeholder="Si son varios investigados, escribe quién falta"></div>
     <div class="field"><label class="field-label" for="nn-paso">¿En qué va?</label><select id="nn-paso">
       <option value="citar">Falta enviar la citación</option><option value="entrega">La citación ya se envió</option><option value="comparecer">La citación ya fue entregada</option>
       <option value="edicto">El edicto ya está fijado</option><option value="fin">Ya quedó notificada</option></select></div>
@@ -968,6 +969,7 @@ function openNotifNueva(id){
   const L = { entrega:"Fecha en que se envió", comparecer:"Fecha de entrega", edicto:"Fecha en que se fijó", fin:"Fecha de la notificación" }, K = { entrega:"fCita", comparecer:"fEntrega", edicto:"fFija", fin:"fFin" };
   const armar = ()=>{
     const paso = $("#nn-paso").value, n = { decision:$("#nn-dec").value, fAuto:$("#nn-fauto").value, paso };
+    const quien = $("#nn-quien").value.trim(); if(quien) n.quien = quien;
     if(!n.fAuto) return { falta:"Escribe la fecha de la decisión." };
     if(n.fAuto>todayStr()) return { falta:"La fecha de la decisión no puede ser futura." };
     if(paso!=="citar"){
@@ -1067,13 +1069,14 @@ function renderHoy(){
   const f = new Date().toLocaleDateString("es-CO",{weekday:"long",day:"numeric",month:"long"});
   document.getElementById("hoy-fecha").textContent = f[0].toUpperCase()+f.slice(1);
   const items = ordenar(ps.flatMap(pendientesDe));
-  const g = { atrasado:[], hoy:[], semana:[], luego:[], tareas:[] };
-  items.forEach((it,i)=> g[grupoDe(it)].push([it,i]));
+  const g = { notif:[], atrasado:[], hoy:[], semana:[], luego:[], tareas:[] };
+  // Las notificaciones sin terminar van aparte y de primeras, para que ninguna se pierda entre los demás plazos.
+  items.forEach((it,i)=> g[it.t && it.t.notif ? "notif" : grupoDe(it)].push([it,i]));
   const cuenta = (n,uno,varios)=> n ? `${n} ${n===1?uno:varios}` : null;
   const cerrados = ps.filter(porDefinir).sort((a,b)=> fechaCierre(a).localeCompare(fechaCierre(b)));
-  const partes = [cuenta(g.atrasado.length,"atrasado","atrasados"), cuenta(g.hoy.length,"para hoy","para hoy"), cuenta(g.semana.length,"en los próximos 7 días hábiles","en los próximos 7 días hábiles"), cuenta(cerrados.length,"cerrado por definir","cerrados por definir")].filter(Boolean);
+  const partes = [cuenta(g.notif.length,"notificación pendiente","notificaciones pendientes"), cuenta(g.atrasado.length,"atrasado","atrasados"), cuenta(g.hoy.length,"para hoy","para hoy"), cuenta(g.semana.length,"en los próximos 7 días hábiles","en los próximos 7 días hábiles"), cuenta(cerrados.length,"cerrado por definir","cerrados por definir")].filter(Boolean);
   document.getElementById("hoy-resumen").textContent = partes.length ? `Tienes ${partes.join(", ").replace(/, ([^,]*)$/," y $1")}.` : "No tienes plazos cercanos.";
-  document.querySelectorAll("[data-pendientes]").forEach(b=>{ const n = g.atrasado.length+g.hoy.length; b.textContent = n; b.hidden = !n; });
+  document.querySelectorAll("[data-pendientes]").forEach(b=>{ const n = items.filter(it=>["atrasado","hoy"].includes(grupoDe(it))).length; b.textContent = n; b.hidden = !n; });
 
   const seccion = (k,titulo,ayuda)=> g[k].length ? `<section class="grupo g-${k}"><h2>${titulo} <span class="cnt">${g[k].length}</span></h2>${ayuda?`<p class="ayuda">${ayuda}</p>`:""}<ul class="items">${g[k].map(([it,i])=>itemHTML(it,i)).join("")}</ul></section>` : "";
   const secCerrados = cerrados.length ? `<section class="grupo g-cerrados"><h2>Cerrados, por definir <span class="cnt">${cerrados.length}</span></h2><p class="ayuda">Ya tienen auto de cierre. Falta decidir si se archivan o pasan a pliego de cargos.</p><ul class="items">${cerrados.map(p=>`<li class="item">
@@ -1084,7 +1087,7 @@ function renderHoy(){
   </li>`).join("")}</ul></section>` : "";
   el.innerHTML = !ps.length
     ? `<div class="vacio"><b>Todavía no hay procesos aquí</b><p>Crea el primero y sus plazos aparecerán en esta lista.</p><button class="btn primary" id="hoy-crear">Nuevo proceso</button></div>`
-    : (seccion("atrasado","Atrasado")+seccion("hoy","Para hoy")+seccion("semana","Próximos 7 días hábiles")+secCerrados+seccion("tareas","Tareas sin fecha")
+    : (seccion("notif","Notificaciones pendientes")+seccion("atrasado","Atrasado")+seccion("hoy","Para hoy")+seccion("semana","Próximos 7 días hábiles")+secCerrados+seccion("tareas","Tareas sin fecha")
       + (g.luego.length?`<details class="grupo" ${STATE.verLuego?"open":""} id="hoy-luego"><summary>Más adelante <span class="cnt">${g.luego.length}</span></summary><ul class="items">${g.luego.map(([it,i])=>itemHTML(it,i)).join("")}</ul></details>`:""))
       || `<div class="vacio"><b>Todo al día</b><p>No hay plazos, actuaciones ni tareas pendientes.</p></div>`;
   bindItems(el, items);
