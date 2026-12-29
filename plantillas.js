@@ -289,7 +289,7 @@ const TIPOS = {
       `San Juan de Pasto, ${c.fecha("fDesfija")}.`,
       `La ${OFICINA} del ${ENTIDAD} hace constar que, en la fecha, siendo las 6:00 p. m., se DESFIJA el EDICTO para notificar ${base}.`, "@firma"]; } },
 };
-const TIPO_POR_ESTADO = { "Indagación previa":"indagacion", "Investigación disciplinaria":"apertura", "Pliego de cargos":"defensor", "Inhibitorio":"inhibitorio", "Archivado":"notificacion" };
+const TIPO_POR_ESTADO = { "Indagación previa":"indagacion", "Investigación disciplinaria":"apertura", "Auto de cierre":"cierre", "Pliego de cargos":"defensor", "Inhibitorio":"inhibitorio", "Archivado":"notificacion" };
 
 /* ---- Contexto: lo que una plantilla puede usar ---- */
 function contexto(tipo, d){

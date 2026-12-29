@@ -370,7 +370,8 @@ function businessDaysBetween(from,to){
 /* ============================================================
    3. ESTADO GLOBAL Y CONSTANTES
    ============================================================ */
-const ESTADOS = ["Indagación previa","Investigación disciplinaria","Pliego de cargos","Inhibitorio","Acumulado","Archivado"];
+const CIERRE = "Auto de cierre";
+const ESTADOS = ["Indagación previa","Investigación disciplinaria",CIERRE,"Pliego de cargos","Inhibitorio","Acumulado","Archivado"];
 const FOLDERS = ["Expediente Completo","Anexos"];
 // Línea de tiempo procesal: cada etapa guarda su propia fecha y NUNCA se borra al avanzar,
 // de modo que quedan todas: informe → indagación → investigación → pliego de cargos / archivo.
@@ -591,12 +592,22 @@ function getUpcomingTerms(p, days){
 const ETAPAS = [
   {estado:"Indagación previa", corto:"Indagación", fecha:"fechaIndagacion"},
   {estado:"Investigación disciplinaria", corto:"Investigación", fecha:"fechaInvestigacion"},
+  {estado:CIERRE, corto:"Auto de cierre"}, // su fecha es la de la actuación "Auto de cierre" (ver fechaCierre)
   {estado:"Pliego de cargos", corto:"Pliego de cargos", fecha:"fechaPliego"},
   {estado:"Archivado", corto:"Archivo", fecha:"fechaArchivo"},
 ];
+// La fecha del auto de cierre no tiene columna propia: es una actuación cumplida del expediente con ese título.
+function actCierre(id){ return STATE.acts.filter(a=>a.processId===id && a.titulo===CIERRE).sort((a,b)=>(b.fecha||"").localeCompare(a.fecha||""))[0]; }
+function fechaCierre(p){ const a = p.id && actCierre(p.id); return (a && a.fecha) || ""; }
+function fechaEtapa(p, e){ return e.estado===CIERRE ? fechaCierre(p) : p[e.fecha]; }
+async function guardarCierre(id, fecha){
+  const a = actCierre(id);
+  if(!a) await DB.add("actuaciones", { processId:id, titulo:CIERRE, fecha, hora:"", responsable:"", descripcion:"Cierre de investigación y traslado para alegatos", completado:true });
+  else if(a.fecha!==fecha || !a.completado) await DB.patch("actuaciones", a.id, { fecha, completado:true });
+}
 function etapaIdx(p){ return ETAPAS.findIndex(e=>e.estado===p.estado); }
 function etapaLabel(p){ return p.motivoArchivo ? `${p.estado} (${p.motivoArchivo})` : (p.estado||"Sin estado"); }
-// Ruta en pequeño: las cuatro etapas como flechas, llenas hasta la actual.
+// Ruta en pequeño: las etapas como flechas, llenas hasta la actual.
 function rutaMini(p){
   const i = etapaIdx(p), fin = p.estado==="Archivado";
   return `<span class="ruta ${fin?"fin":""}" aria-hidden="true">${ETAPAS.map((_,k)=>`<i class="${k<i?"on":k===i?"on now":""}"></i>`).join("")}</span>`;
@@ -606,7 +617,7 @@ function rutaGrande(p){
   const dias = (a,b)=> Math.round((new Date(b+"T00:00:00")-new Date(a+"T00:00:00"))/86400000);
   let prev = p.fechaInforme || null, desde = "el informe";
   return `<ol class="ruta-g">${ETAPAS.map((e,k)=>{
-    const f = p[e.fecha], n = f && prev ? dias(prev,f) : null;
+    const f = fechaEtapa(p,e), n = f && prev ? dias(prev,f) : null;
     const ref = desde;
     if(f){ prev = f; desde = e.corto.toLowerCase(); }
     const cls = k===i ? "now" : (f || k<i) ? "on" : "";
@@ -660,8 +671,8 @@ function openAvanzar(id, destino){
   const sync = ()=>{
     const e = $("#av-estado").value, campo = ESTADO_A_FECHA[e==="Inhibitorio"?"Archivado":e];
     $("#av-vence-wrap").hidden = e==="Archivado" || e==="Inhibitorio";
-    $("#av-fecha-wrap").hidden = !campo;
-    $("#av-fecha").value = (campo && p[campo]) || todayStr();
+    $("#av-fecha-wrap").hidden = !campo && e!==CIERRE;
+    $("#av-fecha").value = (e===CIERRE ? fechaCierre(p) : campo && p[campo]) || todayStr();
   };
   $("#av-estado").addEventListener("change", sync); sync();
   ov.querySelectorAll("[data-meses]").forEach(b=> b.addEventListener("click",()=>{ $("#av-vence").value = sumarMeses($("#av-fecha").value, Number(b.dataset.meses)); }));
@@ -682,6 +693,7 @@ function openAvanzar(id, destino){
       if(r.terminosCerrados) campos.terminos = upd.terminos;
       Object.keys(campos).forEach(k=> campos[k]===undefined && delete campos[k]);
       await DB.patch("processes", id, campos);
+      if(e===CIERRE) await guardarCierre(id, $("#av-fecha").value || todayStr());
       const nota = $("#av-nota").value.trim();
       ov.remove();
       if(nota) await DB.add("notas_items",{ processId:id, content:nota, fecha:new Date().toISOString() });
@@ -887,7 +899,7 @@ function renderEtapas(){
   const porPlazo = (a,b)=> (a.fechaVencimiento||"9999").localeCompare(b.fechaVencimiento||"9999");
   const cols = ETAPAS.map(e=>({ titulo:e.corto, estado:e.estado, items: rows.filter(p=>p.estado===e.estado) }));
   const otros = rows.filter(p=>etapaIdx(p)<0);
-  if(otros.length) cols.splice(3,0,{ titulo:"Otros estados", estado:null, items:otros });
+  if(otros.length) cols.splice(cols.length-1,0,{ titulo:"Otros estados", estado:null, items:otros });
   board.innerHTML = cols.map((c,k)=>{
     const fin = c.estado==="Archivado";
     const items = fin ? [...c.items].sort((a,b)=>(b.fechaArchivo||"").localeCompare(a.fechaArchivo||"")).slice(0,5) : [...c.items].sort(porPlazo);
@@ -1499,6 +1511,7 @@ function resumenFormHTML(p, isNew){
         ${p.motivoArchivo==="Inhibitorio"&&p.estado==="Archivado"?`<div style="font-size:11px;color:var(--text-muted);margin-top:5px;">⚠️ Archivado automáticamente por Inhibitorio. Cambia el estado a otra opción distinta de "Archivado"/"Inhibitorio" para reactivarlo.</div>`:""}
       </div>
       ${FECHAS_FLUJO.map(f=>`<div class="field"><label class="field-label">${f.label}</label><input type="date" id="f-${f.key}" value="${p[f.key]||""}"></div>`).join("")}
+      <div class="field"><label class="field-label" for="f-fechaCierre">Fecha del auto de cierre</label><input type="date" id="f-fechaCierre" value="${fechaCierre(p)}"></div>
     </div>
     <div class="field"><label class="field-label">Observaciones</label><textarea id="f-observaciones" rows="3">${esc(p.observaciones)}</textarea></div>
     </details>
@@ -1527,6 +1540,7 @@ function bindResumenForm(p, id){
     };
     FECHAS_FLUJO.forEach(f=>{ updated[f.key] = val(f.key) || null; });
     if(!updated.radicado){ toast("Ingresa al menos el radicado","err"); return; }
+    const cierre = val("fechaCierre") || (updated.estado===CIERRE ? todayStr() : ""); // se lee antes de cerrar el formulario
     saveBtn.disabled = true; // evita crear el proceso dos veces con doble clic
     const { autoArchived, terminosCerrados:terminosAutoCompletados } = aplicarEtapa(p, updated, !id);
     if(id){
@@ -1536,6 +1550,7 @@ function bindResumenForm(p, id){
           ...FECHAS_FLUJO.map(f=>f.key)].forEach(k=>{ if(updated[k]!==undefined) campos[k] = updated[k]; });
         if(terminosAutoCompletados>0) campos.terminos = updated.terminos;
         await DB.patch("processes", id, campos);
+        if(cierre) await guardarCierre(id, cierre);
         let histMsg = autoArchived? "Estado marcado como Inhibitorio → proceso archivado automáticamente" : "Información general actualizada";
         if(terminosAutoCompletados>0) histMsg += ` (${terminosAutoCompletados} término(s) de la etapa anterior marcados como cumplidos automáticamente)`;
         await logHistorial(id, histMsg);
@@ -1550,6 +1565,7 @@ function bindResumenForm(p, id){
           const { error: asErr } = await sbClient.from("process_assignments").insert({process_id:newId, user_id:STATE.me.id});
           if(asErr) console.error("No se pudo autoasignar el proceso", asErr);
         }
+        if(cierre) await guardarCierre(newId, cierre);
         await logHistorial(newId, autoArchived? "Proceso creado y archivado automáticamente (Inhibitorio)" : "Proceso creado");
         toast(autoArchived? "Proceso archivado automáticamente (Inhibitorio)" : "Proceso creado","ok");
         closeModal();
