@@ -390,7 +390,7 @@ const ESTADO_A_FECHA = {
   "Archivado":"fechaArchivo",
 };
 const TERM_PLANTILLAS = [
-  {nombre:"Pruebas", dias:10},{nombre:"Notificación personal", dias:5},{nombre:"Edicto", dias:3}
+  {nombre:"Pruebas", dias:10} // las notificaciones y edictos tienen su propio control (ver 7b-2)
 ];
 
 let STATE = {
@@ -651,7 +651,8 @@ function aplicarEtapa(p, updated, isNew){
   if(updated.estado==="Archivado" && !updated.fechaArchivo) updated.fechaArchivo = todayStr();
   // Los términos pendientes de la etapa anterior ya no aplican: se cierran para que no sigan saliendo vencidos.
   if(!isNew && p.estado !== updated.estado && Array.isArray(updated.terminos)){
-    updated.terminos = updated.terminos.map(t=>{ if(t.cumplido) return t; r.terminosCerrados++; return { ...t, cumplido:true }; });
+    updated.terminos = updated.terminos.map(t=>{ if(t.cumplido || (t.notif && updated.estado!=="Archivado")) return t; // una notificación abierta sigue viva aunque cambie la etapa
+      r.terminosCerrados++; return { ...t, cumplido:true }; });
   }
   return r;
 }
@@ -664,7 +665,7 @@ function sumarMeses(baseStr, meses){
 function openAvanzar(id, destino){
   const p = STATE.processes.find(x=>x.id===id); if(!p) return;
   const i = etapaIdx(p), siguiente = destino || (i>=0 && i<ETAPAS.length-1 ? ETAPAS[i+1].estado : ETAPAS[0].estado);
-  const abiertos = (p.terminos||[]).filter(t=>!t.cumplido).length;
+  const abiertos = (p.terminos||[]).filter(t=>!t.cumplido && !t.notif).length, notifs = notifsAbiertas(p);
   const vigente = p.fechaVencimiento && p.fechaVencimiento>=todayStr() ? p.fechaVencimiento : "";
   const ov = smallModal(`${p.radicado}: pasar de etapa`, `
     <p class="ayuda">Ahora está en <b>${esc(etapaLabel(p))}</b>.</p>
@@ -673,6 +674,8 @@ function openAvanzar(id, destino){
     <div class="field" id="av-vence-wrap"><label class="field-label">Nuevo vencimiento</label>
       <div class="fila"><input type="date" id="av-vence" value="${vigente}"><button type="button" class="btn sm" data-meses="3">+3 meses</button><button type="button" class="btn sm" data-meses="6">+6 meses</button></div>
       <p class="ayuda">Los meses se cuentan desde la fecha del cambio.${p.fechaVencimiento?` El vencimiento actual es ${fmtDate(p.fechaVencimiento)}.`:""} Sin fecha no habrá alertas de este plazo.</p></div>
+    <label class="access-row" id="av-notif-wrap"><input type="checkbox" id="av-notif" checked><span>Controlar la notificación de esta decisión: citación, 5 días hábiles y edicto</span></label>
+    ${notifs.length?`<p class="aviso" id="av-notif-abierta"></p>`:""}
     <div class="field"><label class="field-label">Nota para el expediente (opcional)</label><textarea id="av-nota" rows="2"></textarea></div>
     ${abiertos?`<p class="aviso">${abiertos===1?"El término pendiente de esta etapa quedará marcado como cumplido.":`Los ${abiertos} términos pendientes de esta etapa quedarán marcados como cumplidos.`}</p>`:""}
     <div class="acciones"><button class="btn" id="av-cancel">Cancelar</button><button class="btn primary" id="av-save">Pasar de etapa</button></div>`);
@@ -681,6 +684,8 @@ function openAvanzar(id, destino){
     const e = $("#av-estado").value, campo = ESTADO_A_FECHA[e==="Inhibitorio"?"Archivado":e];
     $("#av-vence-wrap").hidden = e==="Archivado" || e==="Inhibitorio" || e===CIERRE;
     $("#av-fecha-wrap").hidden = !campo && e!==CIERRE;
+    $("#av-notif-wrap").hidden = !DECISION_DE_ETAPA[e];
+    if(notifs.length){ const q = notifs.map(t=>decisionDe(t).corto).join(", "), a = e==="Archivado" || e==="Inhibitorio"; $("#av-notif-abierta").textContent = `Hay una notificación sin terminar (${q}). ${a?"Al archivar se cerrará su control.":"Su control seguirá abierto."}`; }
     $("#av-fecha").value = (e===CIERRE ? fechaCierre(p) : campo && p[campo]) || todayStr();
   };
   $("#av-estado").addEventListener("change", sync); sync();
@@ -700,13 +705,15 @@ function openAvanzar(id, destino){
       const campos = { estado:upd.estado, motivoArchivo:upd.motivoArchivo, fechaVencimiento:upd.fechaVencimiento, actualizadoEn:new Date().toISOString() };
       if(campo) campos[campo] = upd[campo];
       if(r.terminosCerrados) campos.terminos = upd.terminos;
+      const dn = DECISION_DE_ETAPA[e], controlar = dn && $("#av-notif").checked && !(actual.terminos||[]).some(t=>t.notif && !t.cumplido && t.notif.decision===dn.n);
+      if(controlar) campos.terminos = [...(upd.terminos||[]), terminoDeNotif({ decision:dn.n, fAuto:upd[dn.fecha], paso:"citar" })];
       Object.keys(campos).forEach(k=> campos[k]===undefined && delete campos[k]);
       await DB.patch("processes", id, campos);
       if(e===CIERRE) await guardarCierre(id, $("#av-fecha").value || todayStr());
       const nota = $("#av-nota").value.trim();
       ov.remove();
       if(nota) await DB.add("notas_items",{ processId:id, content:nota, fecha:new Date().toISOString() });
-      await logHistorial(id, `Etapa: ${actual.estado} → ${etapaLabel(upd)}${r.terminosCerrados?` (${r.terminosCerrados} término(s) de la etapa anterior marcados como cumplidos)`:""}`);
+      await logHistorial(id, `Etapa: ${actual.estado} → ${etapaLabel(upd)}${r.terminosCerrados?` (${r.terminosCerrados} término(s) de la etapa anterior marcados como cumplidos)`:""}${controlar?". Se abrió el control de su notificación":""}`);
       toast(`${p.radicado} pasó a ${etapaLabel(upd)}`,"ok");
       await refreshAll();
     }catch(err){ toast("No se pudo cambiar la etapa: "+(err.message||err),"err"); btn.disabled = false; }
@@ -766,7 +773,7 @@ function fechaBloque(f){
   return `<span class="dia"><b>${d.getDate()}</b>${d.toLocaleDateString("es-CO",{month:"short"}).replace(".","")}</span>`;
 }
 function itemHTML(it, i, enCaso){
-  const t = tiempoDe(it), cierre = {termino:"Cumplido", actuacion:"Hecha", tarea:"Hecha"}[it.tipo];
+  const nt = it.t && it.t.notif && !it.t.cumplido ? it.t : null, t = nt ? notifInfo(nt) : tiempoDe(it), cierre = {termino:"Cumplido", actuacion:"Hecha", tarea:"Hecha"}[it.tipo];
   const sub = enCaso ? TIPO[it.tipo]+(it.a && it.a.responsable?`, a cargo de ${it.a.responsable}`:"") : `${it.p.radicado||"(sin radicado)"}, ${it.p.investigado||"sin investigado"}`;
   return `<li class="item ${t.kind}" data-tipo="${it.tipo}">
     ${fechaBloque(it.fecha)}
@@ -775,14 +782,15 @@ function itemHTML(it, i, enCaso){
     <span class="tiempo">${esc(t.txt)}</span>
     <span class="item-acc">${it.tipo==="vence"
       ? `<button class="btn sm" data-fecha="${i}">Cambiar fecha</button>${enCaso?"":`<button class="btn sm fuerte" data-avanzar="${i}">Avanzar etapa</button>`}`
-      : `<button class="btn sm fuerte" data-cerrar="${i}">✓ ${cierre}</button>${enCaso?`<button class="btn sm ghost" data-borrar="${i}" aria-label="Eliminar ${esc(it.titulo)}">✕</button>`:""}`}</span>
+      : `${nt?`<button class="btn sm fuerte" data-notif-item="${i}">${t.btn}</button>`:`<button class="btn sm fuerte" data-cerrar="${i}">✓ ${cierre}</button>`}${enCaso?`<button class="btn sm ghost" data-borrar="${i}" aria-label="Eliminar ${esc(it.titulo)}">✕</button>`:""}`}</span>
   </li>`;
 }
 function bindItems(root, items){
-  const on = (attr, fn)=> root.querySelectorAll(`[data-${attr}]`).forEach(b=> b.addEventListener("click",()=> fn(items[Number(b.dataset[attr])], b)));
+  const on = (attr, fn)=> root.querySelectorAll(`[data-${attr}]`).forEach(b=> b.addEventListener("click",()=> fn(items[Number(b.getAttribute("data-"+attr))], b)));
   root.querySelectorAll("[data-abrir]").forEach(b=> b.addEventListener("click",()=> go("caso", Number(b.dataset.abrir))));
   on("avanzar", it=> openAvanzar(it.p.id));
   on("fecha", it=> openVencimiento(it.p.id));
+  on("notif-item", it=> openNotifPaso(it.p.id, it.t));
   on("cerrar", async (it,b)=>{
     b.disabled = true;
     try{ await marcarItem(it, true); }catch(err){ b.disabled = false; throw err; }
@@ -828,6 +836,227 @@ function locateTermino(ts, t){
   const k = ts.findIndex(x=> x.nombre===t.nombre && x.fechaVence===t.fechaVence && x.fechaInicio===t.fechaInicio && !!x.cumplido===!!t.cumplido);
   if(k<0) throw new Error("Otro usuario cambió este término. Recarga la página.");
   return k;
+}
+
+/* ============================================================
+   7b-2. NOTIFICACIONES: citación → entrega → 5 días hábiles → edicto (o defensor)
+   Cada una es un término del proceso con datos extra en "notif". Al avanzar cambia su nombre y su fecha,
+   así que el calendario y las alertas del servidor la avisan sin cambios en la base de datos.
+   Base legal: Ley 1952 de 2019, art. 127 (Ley 2094 de 2021, art. 23) y art. 225 (Ley 2094, art. 39).
+   ============================================================ */
+const APERTURA = "auto de apertura de investigación disciplinaria", PLIEGO = "pliego de cargos";
+// ley: el artículo 127 la menciona entre las que se notifican por edicto.
+const DECISIONES = [
+  {n:APERTURA, corto:"Apertura de investigación", ley:true}, {n:"auto de vinculación", corto:"Auto de vinculación", ley:true},
+  {n:PLIEGO, corto:"Pliego de cargos", ley:true}, {n:"variación del pliego de cargos", corto:"Variación del pliego", ley:true}, {n:"fallo", corto:"Fallo", ley:true},
+  {n:"auto de indagación previa", corto:"Indagación previa"}, {n:"otra decisión", corto:"Otra decisión"},
+];
+const DECISION_DE_ETAPA = { "Investigación disciplinaria":{n:APERTURA, fecha:"fechaInvestigacion"}, "Pliego de cargos":{n:PLIEGO, fecha:"fechaPliego"} };
+const DIAS_COMPARECER = 5, DIAS_EDICTO = 3;
+const decisionDe = t => DECISIONES.find(d=>d.n===t.notif.decision) || DECISIONES[DECISIONES.length-1];
+const esPliego = n => /pliego/.test(n.decision);
+const masHabiles = (f,n)=> ymd(addBusinessDays(new Date(f+"T00:00:00"), n));
+const esHabil = f => isBusinessDay(new Date(f+"T00:00:00"));
+const limiteComparecer = n => masHabiles(n.fEntrega, DIAS_COMPARECER);
+// El día en que se fija cuenta como el primero (se fija a las 8:00 a. m. y se desfija a las 6:00 p. m. del tercero).
+const finEdicto = f => masHabiles(f, DIAS_EDICTO-1);
+
+// Convierte los datos de la notificación en el término que toca vigilar ahora.
+function terminoDeNotif(n){
+  const c = (DECISIONES.find(d=>d.n===n.decision)||{}).corto || n.decision;
+  const T = (nombre, desde, vence, dias)=>({ nombre:`${nombre}: ${c}`, fechaInicio:desde, dias, fechaVence:vence, cumplido:n.paso==="fin", notif:n });
+  if(n.paso==="citar") return T("Enviar citación", n.devuelta||n.fAuto, masHabiles(n.devuelta||n.fAuto,1), 1);
+  if(n.paso==="entrega") return T("Confirmar entrega de la citación", n.fCita, masHabiles(n.fCita,3), 3);
+  // Vence el día siguiente a los 5 hábiles: ese es el día de fijar, y así la alerta "vence HOY" llega cuando toca actuar.
+  if(n.paso==="comparecer") return T(esPliego(n)?"Si no comparece, defensor o edicto":"Fijar edicto si no comparece", n.fEntrega, masHabiles(limiteComparecer(n),1), DIAS_COMPARECER+1);
+  if(n.paso==="edicto") return T("Desfijar edicto", n.fFija, n.fDesfija, DIAS_EDICTO);
+  if(n.paso==="defensor") return T("Notificar al defensor de oficio", n.fDefensor, masHabiles(n.fDefensor,5), 5);
+  return T("Notificación", n.fFin, n.fFin, 0);
+}
+const FORMAS = { personal:"personalmente", electronica:"por medio electrónico", edicto:"por edicto", defensor:"con el defensor de oficio" };
+function notifsAbiertas(p){ return p.estado==="Archivado" ? [] : (p.terminos||[]).filter(t=>t.notif && !t.cumplido); }
+// La etapa actual nació con una decisión que se notifica y nadie le está llevando el control.
+function sinControl(p){
+  const d = DECISION_DE_ETAPA[p.estado];
+  return d && !(p.terminos||[]).some(t=>t.notif && t.notif.decision===d.n) ? d : null;
+}
+const tocaEdicto = t => t.notif.paso==="comparecer" && todayStr() > limiteComparecer(t.notif);
+// Qué decir y qué botón mostrar según el paso.
+function notifInfo(t){
+  const n = t.notif, i = plazoInfo(t.fechaVence);
+  if(n.paso==="citar") return { txt:t.fechaVence<todayStr()?"Sin citar todavía":"Falta citar", kind:t.fechaVence<=todayStr()?"red":"yellow", btn:"Registrar citación" };
+  if(n.paso==="entrega") return { txt:"Falta la fecha de entrega", kind:t.fechaVence<=todayStr()?"red":"yellow", btn:"Registrar entrega" };
+  if(n.paso==="comparecer"){
+    if(!tocaEdicto(t)) return { txt:`Puede comparecer hasta el ${fmtDate(limiteComparecer(n))}`, kind:"", btn:"Compareció" };
+    const que = esPliego(n) ? "Toca defensor o edicto" : "Toca fijar edicto", at = Math.abs(diasHabilesHasta(t.fechaVence));
+    return { txt: t.fechaVence<todayStr() && at ? `${que}, van ${at} día${at===1?"":"s"} de atraso` : que+(t.fechaVence===todayStr()?" hoy":""), kind:"red", btn:esPliego(n)?"Defensor o edicto":"Fijar edicto" };
+  }
+  if(n.paso==="edicto") return { txt:t.fechaVence>todayStr()?`Fijado hasta el ${fmtDate(n.fDesfija)}`:t.fechaVence===todayStr()?"Se desfija hoy":"Falta registrar la desfijación", kind:t.fechaVence<=todayStr()?"red":"", btn:"Desfijar" };
+  if(n.paso==="defensor") return { txt:"Falta notificar al defensor", kind:i.kind, btn:"Registrar avance" };
+  return { txt:`Notificada ${FORMAS[n.forma]||""} el ${fmtDate(n.fFin)}`, kind:"", btn:"" };
+}
+function pistaHTML(t){
+  const n = t.notif, orden = ["citar","entrega","comparecer","edicto","fin"], k = n.paso==="defensor" ? 3 : orden.indexOf(n.paso);
+  const van = n.fEntrega ? Math.max(0, Math.min(DIAS_COMPARECER, diasHabilesHasta(n.fEntrega)*-1)) : 0;
+  const corta = f => f ? new Date(f+"T00:00:00").toLocaleDateString("es-CO",{day:"numeric",month:"short"}).replace(".","") : "";
+  const directo = n.paso==="fin" && (n.forma==="personal"||n.forma==="electronica");
+  const toca = tocaEdicto(t);
+  const celdas = [
+    ["Citación", corta(n.fCita), n.fCita],
+    ["Entrega", corta(n.fEntrega), n.fEntrega],
+    ["5 días", n.fEntrega && !directo ? `<i class="pips" role="img" aria-label="${van} de 5 días hábiles">${[0,1,2,3,4].map(x=>`<u class="${x<van?"on":""}"></u>`).join("")}</i>` : "", n.fEntrega && (k>2 || toca)],
+    [n.fDefensor && !n.fFija ? "Defensor" : esPliego(n) && !n.fFija ? "Def. o edicto" : "Edicto", corta(n.fFija||n.fDefensor), n.fFija||n.fDefensor],
+    ["Notificada", corta(n.fFin), n.fFin],
+  ];
+  const ahora = toca ? 3 : k;
+  return `<ol class="pista">${celdas.map(([l,v,ok],x)=>`<li class="${x===ahora && n.paso!=="fin" ? "now"+(notifInfo(t).kind==="red"?" red":"") : ok?"on":directo?"no":""}" ${x===ahora?'aria-current="step"':""}><b>${l}</b><span>${v}</span></li>`).join("")}</ol>`;
+}
+function notifHTML(t, i){
+  const f = notifInfo(t), d = decisionDe(t);
+  return `<li class="notif ${f.kind}">
+    <div class="item-main"><b>${esc(d.corto)}</b><span>Decisión del ${fmtDate(t.notif.fAuto)}</span></div>
+    ${pistaHTML(t)}
+    <span class="tiempo">${esc(f.txt)}</span>
+    <span class="item-acc">${t.notif.fFija || tocaEdicto(t)?`<button class="btn sm" data-edicto-doc="${i}">Hacer el edicto</button>`:""}<button class="btn sm ${f.kind==="red"?"primary":"fuerte"}" data-notif="${i}">${f.btn}</button><button class="btn sm ghost" data-notif-quitar="${i}" aria-label="Quitar el control de ${esc(d.corto)}">✕</button></span>
+  </li>`;
+}
+function bindNotifs(root, lista){
+  root.querySelectorAll("[data-notif]").forEach(b=> b.addEventListener("click",()=>{ const [p,t] = lista[Number(b.dataset.notif)]; openNotifPaso(p.id, t); }));
+  root.querySelectorAll("[data-edicto-doc]").forEach(b=> b.addEventListener("click",()=>{ const [p,t] = lista[Number(b.dataset.edictoDoc)]; documentoEdicto(p.id, t); }));
+  root.querySelectorAll("[data-notif-quitar]").forEach(b=> b.addEventListener("click", async ()=>{
+    const [p,t] = lista[Number(b.dataset.notifQuitar)];
+    if(!confirm(`¿Quitar el control de la notificación "${decisionDe(t).corto}"? Dejará de avisar.`)) return;
+    await saveTerminos(p.id, ts=>{ ts.splice(locateTermino(ts,t),1); }, `Control de notificación eliminado: ${decisionDe(t).corto}`);
+    toast("Control eliminado","ok"); await refreshAll();
+  }));
+  root.querySelectorAll("[data-notif-reabrir]").forEach(b=> b.addEventListener("click", async ()=>{ const [p,t] = lista[Number(b.dataset.notifReabrir)]; b.disabled = true; await deshacerNotif(p.id, t); await refreshAll(); }));
+  root.querySelectorAll("[data-controlar]").forEach(b=> b.addEventListener("click",()=> openNotifNueva(Number(b.dataset.controlar))));
+}
+function documentoEdicto(id, t){
+  const n = t.notif, fija = n.fFija || (esHabil(todayStr()) ? todayStr() : masHabiles(todayStr(),1));
+  openCrearDocumento(id, { tipo:"edicto", fecha:fija, campos:{ ...(decisionDe(t).ley?{providencia:n.decision}:{}), fAuto:n.fAuto, fDesfija:n.fDesfija||finEdicto(fija) } });
+}
+// Guarda el paso y conserva el estado anterior para poder deshacerlo.
+async function guardarNotif(id, t, cambios, msg){
+  const { antes, ...base } = t.notif, { notif, _waSent, ...resto } = t;
+  const nuevo = terminoDeNotif({ ...base, ...cambios, antes:{ ...resto, notif:base } });
+  await saveTerminos(id, ts=>{ ts[locateTermino(ts,t)] = nuevo; }, msg);
+  return nuevo;
+}
+async function deshacerNotif(id, t){
+  const { antes, ...n } = t.notif;
+  const previo = t.cumplido && n.paso!=="fin" ? { ...t, cumplido:false } // se cerró al archivar
+    : antes ? { ...antes } : terminoDeNotif({ ...n, paso:"citar", fFin:null, forma:null });
+  await saveTerminos(id, ts=>{ ts[locateTermino(ts,t)] = previo; }, `Notificación (${decisionDe(t).corto}): se deshizo el último paso`);
+}
+
+/* ---- Ventana para empezar el control ---- */
+function openNotifNueva(id){
+  const p = STATE.processes.find(x=>x.id===id); if(!p) return;
+  const sug = sinControl(p) || DECISION_DE_ETAPA[p.estado] || {};
+  const ov = smallModal(`${p.radicado}: controlar notificación`, `
+    <div class="field"><label class="field-label" for="nn-dec">Decisión que se notifica</label><select id="nn-dec">${DECISIONES.map(d=>`<option value="${d.n}" ${d.n===sug.n?"selected":""}>${d.corto}</option>`).join("")}</select><p class="ayuda" id="nn-ley"></p></div>
+    <div class="field"><label class="field-label" for="nn-fauto">Fecha de la decisión</label><input type="date" id="nn-fauto" max="${todayStr()}" value="${(sug.fecha && p[sug.fecha])||""}"></div>
+    <div class="field"><label class="field-label" for="nn-paso">¿En qué va?</label><select id="nn-paso">
+      <option value="citar">Falta enviar la citación</option><option value="entrega">La citación ya se envió</option><option value="comparecer">La citación ya fue entregada</option>
+      <option value="edicto">El edicto ya está fijado</option><option value="fin">Ya quedó notificada</option></select></div>
+    <div class="field" id="nn-forma-w"><label class="field-label" for="nn-forma">Cómo se notificó</label><select id="nn-forma">${Object.entries(FORMAS).map(([k,v])=>`<option value="${k}">${v[0].toUpperCase()+v.slice(1)}</option>`).join("")}</select></div>
+    <div class="field" id="nn-f-w"><label class="field-label" for="nn-f" id="nn-f-l"></label><input type="date" id="nn-f" max="${todayStr()}"></div>
+    <p class="aviso" id="nn-res" aria-live="polite"></p>
+    <div class="acciones"><button class="btn" id="nn-cancel">Cancelar</button><button class="btn primary" id="nn-save">Empezar control</button></div>`);
+  const $ = s=> ov.querySelector(s);
+  const L = { entrega:"Fecha en que se envió", comparecer:"Fecha de entrega", edicto:"Fecha en que se fijó", fin:"Fecha de la notificación" }, K = { entrega:"fCita", comparecer:"fEntrega", edicto:"fFija", fin:"fFin" };
+  const armar = ()=>{
+    const paso = $("#nn-paso").value, n = { decision:$("#nn-dec").value, fAuto:$("#nn-fauto").value, paso };
+    if(!n.fAuto) return { falta:"Escribe la fecha de la decisión." };
+    if(n.fAuto>todayStr()) return { falta:"La fecha de la decisión no puede ser futura." };
+    if(paso!=="citar"){
+      const f = $("#nn-f").value; if(!f) return { falta:`Escribe la fecha: ${L[paso].toLowerCase()}.` };
+      if(f<n.fAuto) return { falta:"Esa fecha es anterior a la decisión." };
+      if(f>todayStr()) return { falta:"Esa fecha no puede ser futura." };
+      n[K[paso]] = f;
+      if(paso==="edicto"){ if(!esHabil(f)) return { falta:"El edicto se fija en un día hábil." }; n.fDesfija = finEdicto(f); }
+      if(paso==="fin") n.forma = $("#nn-forma").value;
+    }
+    return { t:terminoDeNotif(n) };
+  };
+  const sync = ()=>{
+    const paso = $("#nn-paso").value, d = DECISIONES.find(x=>x.n===$("#nn-dec").value);
+    $("#nn-ley").textContent = d.ley ? "" : "El artículo 127 no la incluye entre las que se notifican por edicto. Confirma cómo se notifica antes de fijarlo.";
+    $("#nn-forma-w").hidden = paso!=="fin"; $("#nn-f-w").hidden = paso==="citar"; $("#nn-f-l").textContent = L[paso]||"";
+    const r = armar(); $("#nn-res").textContent = r.falta || proximoTxt(r.t);
+  };
+  ov.querySelectorAll("select,input").forEach(e=> e.addEventListener("input", sync)); sync();
+  $("#nn-cancel").addEventListener("click",()=>ov.remove());
+  $("#nn-save").addEventListener("click", async ()=>{
+    const r = armar(); if(r.falta){ toast(r.falta,"err"); return; }
+    $("#nn-save").disabled = true;
+    try{
+      await saveTerminos(id, ts=>{ if(ts.some(x=>x.notif && !x.cumplido && x.notif.decision===r.t.notif.decision)) throw new Error("Esa decisión ya tiene un control abierto."); ts.push(r.t); }, `Control de notificación: ${decisionDe(r.t).corto}. ${proximoTxt(r.t)}`);
+      ov.remove(); toast("Control de notificación guardado","ok"); await refreshAll();
+    }catch(err){ $("#nn-save").disabled = false; toast("No se pudo guardar: "+(err.message||err),"err"); }
+  });
+}
+function proximoTxt(t){
+  const n = t.notif;
+  return n.paso==="citar" ? "Lo que sigue: enviar la citación."
+    : n.paso==="entrega" ? "Lo que sigue: registrar cuándo se entregó. Los 5 días no corren hasta tener esa fecha."
+    : n.paso==="comparecer" ? `Puede comparecer hasta el ${fmtDate(limiteComparecer(n))}. Si no lo hace, el ${fmtDate(t.fechaVence)} toca ${esPliego(n)?"designar defensor de oficio o fijar edicto":"fijar edicto"}.`
+    : n.paso==="edicto" ? `El edicto se desfija el ${fmtDate(n.fDesfija)}.`
+    : n.paso==="defensor" ? "Lo que sigue: notificar al defensor de oficio."
+    : `Notificada ${FORMAS[n.forma]} el ${fmtDate(n.fFin)}.`;
+}
+
+/* ---- Ventana para registrar lo que pasó ---- */
+function openNotifPaso(id, t){
+  const p = STATE.processes.find(x=>x.id===id); if(!p) return;
+  const n = t.notif, hoy = todayStr(), pl = esPliego(n), lim = n.fEntrega && limiteComparecer(n);
+  const previa = n.fFija||n.fDefensor||n.fEntrega||n.fCita||n.fAuto;
+  // [clave, texto, etiqueta de la fecha, fecha mínima, cambios(fecha)]
+  const personal = ["personal","Se notificó personalmente","Fecha en que se notificó",previa,f=>({paso:"fin",forma:"personal",fFin:f})];
+  const electronica = ["electronica","Aceptó y se notificó por medio electrónico","Fecha en que se notificó",previa,f=>({paso:"fin",forma:"electronica",fFin:f})];
+  const defensor = ["defensor","No compareció: se pide defensor de oficio","Fecha de la solicitud",n.fDesfija||(lim&&masHabiles(lim,1)),f=>({paso:"defensor",fDefensor:f})];
+  const edicto = ["edicto","No compareció: se fija edicto","Fecha en que se fija",lim&&masHabiles(lim,1),f=>({paso:"edicto",fFija:f,fDesfija:finEdicto(f)})];
+  const ops = {
+    citar:[["cita","Se envió la citación","Fecha de envío",n.devuelta||n.fAuto,f=>({paso:"entrega",fCita:f})], personal, electronica],
+    entrega:[["entregada","La citación fue entregada","Fecha de entrega",n.fCita,f=>({paso:"comparecer",fEntrega:f})], ["devuelta","No se pudo entregar: hay que citar de nuevo","Fecha en que se supo",n.fCita,f=>({paso:"citar",fCita:null,fAuto:n.fAuto,devuelta:f})], personal, electronica],
+    comparecer: tocaEdicto(t) ? [...(pl?[defensor,edicto]:[edicto]), personal, electronica] : [personal, electronica],
+    edicto:[["desfija","Se desfijó el edicto y quedó notificada","Fecha de desfijación",n.fDesfija,f=>({paso:"fin",forma:"edicto",fFin:f})], ...(pl?[["desfija-def","Se desfijó y se pide defensor de oficio","Fecha de la solicitud",n.fDesfija,f=>({paso:"defensor",fDefensor:f})]]:[]), personal],
+    defensor:[["def-ok","Se notificó al defensor de oficio","Fecha en que se notificó",n.fDefensor,f=>({paso:"fin",forma:"defensor",fFin:f})], personal],
+  }[n.paso] || [];
+  const nota = n.paso==="comparecer" && !tocaEdicto(t) ? `Puede comparecer hasta el ${fmtDate(lim)}. Desde el ${fmtDate(t.fechaVence)} podrás registrar ${pl?"el defensor o el edicto":"el edicto"}.`
+    : n.paso==="comparecer" && pl ? "Para el pliego de cargos, el artículo 225 ordena designar defensor de oficio cuando nadie se presenta en los 5 días. El artículo 127 también lo menciona entre lo que se notifica por edicto."
+    : n.paso==="comparecer" && !decisionDe(t).ley ? "El artículo 127 no incluye esta decisión entre las que se notifican por edicto. Confírmalo antes de fijarlo." : "";
+  const ov = smallModal(`${p.radicado}: ${decisionDe(t).corto}`, `
+    ${pistaHTML(t)}
+    ${nota?`<p class="aviso">${nota}</p>`:""}
+    <fieldset class="opciones"><legend class="field-label">¿Qué pasó?</legend>${ops.map((o,i)=>`<label><input type="radio" name="np" value="${i}" ${i?"":"checked"}><span>${o[1]}</span></label>`).join("")}</fieldset>
+    <div class="field"><label class="field-label" for="np-f" id="np-l"></label><input type="date" id="np-f" max="${hoy}" value="${n.paso==="edicto"&&n.fDesfija<=hoy?n.fDesfija:hoy}"></div>
+    <p class="ayuda" id="np-res" aria-live="polite"></p>
+    <div class="acciones">${n.antes?`<button class="btn ghost" id="np-undo" style="margin-right:auto">Deshacer el paso anterior</button>`:""}<button class="btn" id="np-cancel">Cancelar</button><button class="btn primary" id="np-save">Guardar</button></div>`);
+  const $ = s=> ov.querySelector(s), op = ()=> ops[Number(ov.querySelector("[name=np]:checked").value)];
+  const revisar = ()=>{
+    const o = op(), f = $("#np-f").value;
+    if(!f) return { falta:"Escribe la fecha." };
+    if(f>hoy) return { falta:"La fecha no puede ser futura." };
+    if(o[3] && f<o[3]) return { falta:`La fecha no puede ser anterior al ${fmtDate(o[3])}.` };
+    if(o[0]==="edicto" && !esHabil(f)) return { falta:"El edicto se fija en un día hábil." };
+    return { o, f, cambios:o[4](f) };
+  };
+  const sync = ()=>{ $("#np-l").textContent = op()[2]; const r = revisar(); $("#np-res").textContent = r.falta || proximoTxt(terminoDeNotif({ ...n, ...r.cambios })); };
+  ov.querySelectorAll("input").forEach(e=> e.addEventListener("input", sync)); sync();
+  $("#np-cancel").addEventListener("click",()=>ov.remove());
+  $("#np-undo")?.addEventListener("click", async (e)=>{ e.target.disabled = true; try{ await deshacerNotif(id, t); ov.remove(); toast("Paso deshecho","ok"); await refreshAll(); }catch(err){ e.target.disabled = false; throw err; } });
+  $("#np-save").addEventListener("click", async ()=>{
+    const r = revisar(); if(r.falta){ toast(r.falta,"err"); return; }
+    $("#np-save").disabled = true;
+    try{
+      const nuevo = await guardarNotif(id, t, r.cambios, `Notificación (${decisionDe(t).corto}): ${r.o[1]}, ${fmtDate(r.f)}`);
+      ov.remove(); await refreshAll();
+      if(r.o[0]==="edicto") toast("Edicto registrado. "+proximoTxt(nuevo),"ok",{ label:"Hacer el edicto", fn:()=>{ go("caso", id); documentoEdicto(id, nuevo); } });
+      else toast(proximoTxt(nuevo),"ok");
+    }catch(err){ $("#np-save").disabled = false; toast("No se pudo guardar: "+(err.message||err),"err"); }
+  });
 }
 
 /* ============================================================
@@ -1391,6 +1620,7 @@ function renderCaso(){
       <div class="segs" role="group" aria-label="Secciones del proceso"><button data-seg="hacer" aria-pressed="true">Por hacer</button><button data-seg="exp" aria-pressed="false">Expediente</button><button data-seg="hist" aria-pressed="false">Acceso e historial</button></div>
       <div class="caso" id="caso-cuerpo" data-seg="hacer">
         <div class="caso-main">
+          <section data-s="hacer" id="caso-notif"></section>
           <section data-s="hacer" id="caso-hacer"></section>
           <section data-s="hacer"><h2>Notas</h2><div id="notas-wrap"></div></section>
           <section data-s="hist"><h2>Historial</h2><div id="hist-wrap"></div></section>
@@ -1433,9 +1663,18 @@ function renderCaso(){
     ${fieldView("Informe", p.fechaInforme && fmtDate(p.fechaInforme))}
     ${fieldView("Apertura", p.fechaApertura && fmtDate(p.fechaApertura))}
     <div class="ancho">${fieldView("Resumen", p.resumen)}${fieldView("Observaciones", p.observaciones)}</div></dl>`;
-  renderHacer(p, id);
+  renderNotifCaso(p, id); renderHacer(p, id);
   if(!notaSinGuardar()) renderNotasTab(id); // si alguien está escribiendo una nota, no se toca
   renderDocumentosTab(id); renderPersonasTab(id); renderAccesoTab(id); renderHistorialTab(id);
+}
+
+function renderNotifCaso(p, id){
+  const el = document.getElementById("caso-notif"), falta = p.estado!=="Archivado" && sinControl(p);
+  const lista = (p.terminos||[]).filter(t=>t.notif).map(t=>[p,t]);
+  el.innerHTML = `<div class="sec-cab"><h2>Notificaciones</h2><button class="btn sm" data-controlar="${id}">+ Notificación</button></div>
+    ${falta?`<p class="aviso">Falta decir en qué va la notificación: ${esc(DECISIONES.find(d=>d.n===falta.n).corto.toLowerCase())}.</p>`:""}
+    ${lista.length?`<ul class="items">${lista.map(([,t],i)=> t.cumplido ? `<li class="notif fin"><div class="item-main"><b>${esc(decisionDe(t).corto)}</b><span>${esc(t.notif.paso==="fin"?notifInfo(t).txt:"Se cerró al archivar, sin terminar")}</span></div>${pistaHTML(t)}${p.estado==="Archivado"?"":`<span class="item-acc"><button class="btn sm ghost" data-notif-reabrir="${i}">Deshacer</button></span>`}</li>` : notifHTML(t,i)).join("")}</ul>`:falta?"":`<p class="ayuda">Ninguna notificación en control.</p>`}`;
+  bindNotifs(el, lista);
 }
 
 /* ---- Por hacer: tareas, actuaciones y términos del proceso ---- */
@@ -1444,7 +1683,7 @@ function renderHacer(p, id){
   const prev = document.getElementById("tarea-nueva");
   const texto = prev ? prev.value : "", foco = document.activeElement===prev;
   const items = ordenar([
-    ...(p.terminos||[]).map(t=>({ tipo:"termino", p, t, fecha:t.fechaVence, titulo:t.nombre, ok:!!t.cumplido })),
+    ...(p.terminos||[]).filter(t=>!t.notif).map(t=>({ tipo:"termino", p, t, fecha:t.fechaVence, titulo:t.nombre, ok:!!t.cumplido })),
     ...STATE.acts.filter(a=>a.processId===id).map(a=>({ tipo:"actuacion", p, a, fecha:a.fecha, hora:a.hora||"", titulo:a.titulo||a.descripcion||"Actuación", ok:!!a.completado })),
     ...STATE.tareas.filter(t=>t.processId===id).map(t=>({ tipo:"tarea", p, tarea:t, fecha:null, titulo:t.titulo, ok:!!t.hecha })),
   ]);
@@ -1470,7 +1709,7 @@ function renderHacer(p, id){
 }
 function openTerminoForm(id){
   const ov = smallModal("Nuevo término", `
-    <div class="chips">${TERM_PLANTILLAS.map(t=>`<button type="button" class="btn sm" data-dias="${t.dias}" data-nm="${t.nombre}">${t.nombre}, ${t.dias} días</button>`).join("")}</div>
+    <div class="chips">${TERM_PLANTILLAS.map(t=>`<button type="button" class="btn sm" data-dias="${t.dias}" data-nm="${t.nombre}">${t.nombre}, ${t.dias} días</button>`).join("")}<button type="button" class="btn sm" id="t-notif">Notificación o edicto</button></div>
     <div class="field"><label class="field-label">Nombre</label><input type="text" id="t-nombre" placeholder="Ej: Descargos"></div>
     <div class="grid2"><div class="field"><label class="field-label">Empieza a contar después del</label><input type="date" id="t-inicio" value="${todayStr()}"></div>
     <div class="field"><label class="field-label">Días hábiles</label><input type="number" id="t-dias" value="10" min="1"></div></div>
@@ -1483,6 +1722,7 @@ function openTerminoForm(id){
   $("#t-dias").addEventListener("input", recalc); $("#t-inicio").addEventListener("input", recalc); recalc();
   ov.querySelectorAll("[data-dias]").forEach(b=> b.addEventListener("click",()=>{ $("#t-dias").value = b.dataset.dias; $("#t-nombre").value = b.dataset.nm; recalc(); }));
   $("#t-cancel").addEventListener("click",()=>ov.remove());
+  $("#t-notif").addEventListener("click",()=>{ ov.remove(); openNotifNueva(id); });
   $("#t-add").addEventListener("click", async ()=>{
     const v = vence(), nombre = $("#t-nombre").value.trim() || "Término";
     if(!v){ toast("Completa la fecha de inicio y los días","err"); return; }
@@ -1733,7 +1973,7 @@ function smallModal(title, bodyHTML, opts = {}){
 
 /* ---- Crear documento: borrador de Word desde una plantilla (plantillas.js) ---- */
 const FIRMAS_KEY = "ocid-doc-firmas"; // nombres de quienes firman: solo en este navegador
-async function openCrearDocumento(id){
+async function openCrearDocumento(id, previo){ // previo: {tipo, fecha, campos} para abrirlo ya lleno
   const p = STATE.processes.find(x=>x.id===id); if(!p) return;
   const personas = await DB.byIndex("personas","processId",id);
   if(STATE.currentProcessId!==id) return;
@@ -1782,7 +2022,8 @@ async function openCrearDocumento(id){
     }).join("");
     ov.querySelectorAll("[data-k]").forEach(el=> el.addEventListener("input",()=>{ vals[el.dataset.k] = el.value; tocados.add(el.dataset.k); }));
   };
-  $("#cd-tipo").value = TIPO_POR_ESTADO[p.estado] || "pruebas";
+  $("#cd-tipo").value = (previo && previo.tipo) || TIPO_POR_ESTADO[p.estado] || "pruebas";
+  if(previo){ if(previo.fecha) $("#cd-fecha").value = previo.fecha; Object.entries(previo.campos||{}).forEach(([k,v])=>{ vals[k] = v; tocados.add(k); }); }
   pintarInvs(); pintarCampos();
   $("#cd-tipo").addEventListener("change", pintarCampos);
   $("#cd-inv-mas").addEventListener("click",()=>{ invs.push({trat:"x",nombre:"",documento:"",cargo:""}); pintarInvs(); ov.querySelector(".cd-persona:last-child [data-c=nombre]").focus(); });
