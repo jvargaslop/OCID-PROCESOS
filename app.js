@@ -551,12 +551,21 @@ document.getElementById("theme-toggle").addEventListener("click",()=>{
 /* ============================================================
    6. TÉRMINOS: helpers sobre un proceso
    ============================================================ */
+// Con el auto de cierre termina la investigación: su vencimiento se conserva como dato, pero ya no cuenta como plazo.
+// Desde ahí el proceso está pendiente de decidir: archivo o pliego de cargos.
+function porDefinir(p){ return p.estado===CIERRE; }
+function plazoDe(p){ return porDefinir(p) ? "" : p.fechaVencimiento; }
+function cierreTxt(p){
+  const f = fechaCierre(p); if(!f) return "Cerrado, sin fecha";
+  const n = businessDaysBetween(new Date(f+"T00:00:00"), new Date(todayStr()+"T00:00:00"));
+  return n>0 ? `Cerrado hace ${n} día${n===1?"":"s"} hábil${n===1?"":"es"}` : "Cerrado hoy";
+}
 function getAllTerms(p){
   // Combina los términos manuales (pestaña Términos) con la fecha de vencimiento
   // general del proceso, para que ambas disparen alertas, calendario y colores.
   const arr = [...(p.terminos||[])];
-  if(p.fechaVencimiento){
-    arr.push({ nombre:"Vencimiento del proceso", fechaVence:p.fechaVencimiento, cumplido: p.estado==="Archivado" });
+  if(plazoDe(p)){
+    arr.push({ nombre:"Vencimiento del proceso", fechaVence:plazoDe(p), cumplido: p.estado==="Archivado" });
   }
   return arr;
 }
@@ -670,7 +679,7 @@ function openAvanzar(id, destino){
   const $ = s=> ov.querySelector(s);
   const sync = ()=>{
     const e = $("#av-estado").value, campo = ESTADO_A_FECHA[e==="Inhibitorio"?"Archivado":e];
-    $("#av-vence-wrap").hidden = e==="Archivado" || e==="Inhibitorio";
+    $("#av-vence-wrap").hidden = e==="Archivado" || e==="Inhibitorio" || e===CIERRE;
     $("#av-fecha-wrap").hidden = !campo && e!==CIERRE;
     $("#av-fecha").value = (e===CIERRE ? fechaCierre(p) : campo && p[campo]) || todayStr();
   };
@@ -730,7 +739,7 @@ function openVencimiento(id){
 const TIPO = { vence:"Vencimiento", termino:"Término", actuacion:"Actuación", tarea:"Tarea" };
 function pendientesDe(p){
   const items = [], abierto = p.estado!=="Archivado";
-  if(abierto && p.fechaVencimiento) items.push({ tipo:"vence", p, fecha:p.fechaVencimiento, titulo:"Vence el proceso" });
+  if(abierto && plazoDe(p)) items.push({ tipo:"vence", p, fecha:plazoDe(p), titulo:"Vence el proceso" });
   if(abierto) (p.terminos||[]).forEach(t=>{ if(!t.cumplido && t.fechaVence) items.push({ tipo:"termino", p, t, fecha:t.fechaVence, titulo:t.nombre }); });
   if(abierto) STATE.acts.forEach(a=>{ if(a.processId===p.id && !a.completado) items.push({ tipo:"actuacion", p, a, fecha:a.fecha, hora:a.hora||"", titulo:a.titulo||a.descripcion||"Actuación" }); });
   STATE.tareas.forEach(t=>{ if(t.processId===p.id && !t.hecha) items.push({ tipo:"tarea", p, tarea:t, fecha:null, titulo:t.titulo }); });
@@ -791,6 +800,7 @@ function bindItems(root, items){
     toast("Eliminado","ok"); await refreshAll();
   });
 }
+function bindDefinir(root){ root.querySelectorAll("[data-definir]").forEach(b=> b.addEventListener("click",()=> openAvanzar(Number(b.dataset.definir), b.dataset.destino))); }
 async function marcarItem(it, hecho){
   const id = it.p.id;
   if(it.tipo==="termino"){
@@ -831,24 +841,32 @@ function renderHoy(){
   const g = { atrasado:[], hoy:[], semana:[], luego:[], tareas:[] };
   items.forEach((it,i)=> g[grupoDe(it)].push([it,i]));
   const cuenta = (n,uno,varios)=> n ? `${n} ${n===1?uno:varios}` : null;
-  const partes = [cuenta(g.atrasado.length,"atrasado","atrasados"), cuenta(g.hoy.length,"para hoy","para hoy"), cuenta(g.semana.length,"en los próximos 7 días hábiles","en los próximos 7 días hábiles")].filter(Boolean);
+  const cerrados = ps.filter(porDefinir).sort((a,b)=> fechaCierre(a).localeCompare(fechaCierre(b)));
+  const partes = [cuenta(g.atrasado.length,"atrasado","atrasados"), cuenta(g.hoy.length,"para hoy","para hoy"), cuenta(g.semana.length,"en los próximos 7 días hábiles","en los próximos 7 días hábiles"), cuenta(cerrados.length,"cerrado por definir","cerrados por definir")].filter(Boolean);
   document.getElementById("hoy-resumen").textContent = partes.length ? `Tienes ${partes.join(", ").replace(/, ([^,]*)$/," y $1")}.` : "No tienes plazos cercanos.";
   document.querySelectorAll("[data-pendientes]").forEach(b=>{ const n = g.atrasado.length+g.hoy.length; b.textContent = n; b.hidden = !n; });
 
   const seccion = (k,titulo,ayuda)=> g[k].length ? `<section class="grupo g-${k}"><h2>${titulo} <span class="cnt">${g[k].length}</span></h2>${ayuda?`<p class="ayuda">${ayuda}</p>`:""}<ul class="items">${g[k].map(([it,i])=>itemHTML(it,i)).join("")}</ul></section>` : "";
+  const secCerrados = cerrados.length ? `<section class="grupo g-cerrados"><h2>Cerrados, por definir <span class="cnt">${cerrados.length}</span></h2><p class="ayuda">Ya tienen auto de cierre. Falta decidir si se archivan o pasan a pliego de cargos.</p><ul class="items">${cerrados.map(p=>`<li class="item">
+    ${fechaBloque(fechaCierre(p))}
+    <button type="button" class="item-main" data-abrir="${p.id}"><b>${esc(p.radicado||"(sin radicado)")}</b><span>${esc(p.investigado||"sin investigado")}</span></button>
+    <span class="tiempo">${cierreTxt(p)}</span>
+    <span class="item-acc"><button class="btn sm" data-definir="${p.id}" data-destino="Archivado">Archivar</button><button class="btn sm" data-definir="${p.id}" data-destino="Pliego de cargos">Pliego de cargos</button></span>
+  </li>`).join("")}</ul></section>` : "";
   el.innerHTML = !ps.length
     ? `<div class="vacio"><b>Todavía no hay procesos aquí</b><p>Crea el primero y sus plazos aparecerán en esta lista.</p><button class="btn primary" id="hoy-crear">Nuevo proceso</button></div>`
-    : (seccion("atrasado","Atrasado")+seccion("hoy","Para hoy")+seccion("semana","Próximos 7 días hábiles")+seccion("tareas","Tareas sin fecha")
+    : (seccion("atrasado","Atrasado")+seccion("hoy","Para hoy")+seccion("semana","Próximos 7 días hábiles")+secCerrados+seccion("tareas","Tareas sin fecha")
       + (g.luego.length?`<details class="grupo" ${STATE.verLuego?"open":""} id="hoy-luego"><summary>Más adelante <span class="cnt">${g.luego.length}</span></summary><ul class="items">${g.luego.map(([it,i])=>itemHTML(it,i)).join("")}</ul></details>`:""))
       || `<div class="vacio"><b>Todo al día</b><p>No hay plazos, actuaciones ni tareas pendientes.</p></div>`;
   bindItems(el, items);
+  bindDefinir(el);
   document.getElementById("hoy-crear")?.addEventListener("click",()=> openProcessForm(null));
   document.getElementById("hoy-luego")?.addEventListener("toggle",(e)=>{ STATE.verLuego = e.target.open; });
 
   // Procesos a los que les falta algo para que el sistema pueda avisar o alguien responda por ellos
   const activos = ps.filter(p=>p.estado!=="Archivado"), isAdmin = STATE.me && STATE.me.role==="admin";
   const faltas = [
-    ...activos.filter(p=>!p.fechaVencimiento).map(p=>({p, txt:"Sin fecha de vencimiento: no genera alertas", btn:"Poner fecha", fn:()=>openVencimiento(p.id)})),
+    ...activos.filter(p=>!p.fechaVencimiento && !porDefinir(p)).map(p=>({p, txt:"Sin fecha de vencimiento: no genera alertas", btn:"Poner fecha", fn:()=>openVencimiento(p.id)})),
     ...(isAdmin ? activos.filter(p=>!STATE.asignados.has(p.id)).map(p=>({p, txt:"Sin responsable asignado", btn:"Asignar", fn:()=>openAsignar(p.id)})) : []),
   ];
   const fe = document.getElementById("hoy-faltas");
@@ -892,7 +910,7 @@ function cardHTML(p){
   const abierto = p.estado!=="Archivado";
   return `<div class="kc-top"><span class="rad">${esc(p.radicado||"(sin radicado)")}</span>${p.prioridad==="Alta"?prioBadge(p.prioridad):""}</div>
     <div class="who">${esc(p.investigado||"Sin investigado")}</div>
-    <div class="kc-pie">${abierto ? (p.fechaVencimiento ? plazoChip(p.fechaVencimiento) : `<span class="badge due-none">Sin vencimiento</span>`) : `<span class="badge due-none">${p.fechaArchivo?"Archivado el "+fmtDate(p.fechaArchivo):"Archivado"}</span>`}${n?`<span class="kc-n">${n} pendiente${n===1?"":"s"}</span>`:""}</div>`;
+    <div class="kc-pie">${porDefinir(p) ? `<span class="badge due-yellow">Por definir</span><span class="kc-n">${cierreTxt(p)}</span>` : abierto ? (p.fechaVencimiento ? plazoChip(p.fechaVencimiento) : `<span class="badge due-none">Sin vencimiento</span>`) : `<span class="badge due-none">${p.fechaArchivo?"Archivado el "+fmtDate(p.fechaArchivo):"Archivado"}</span>`}${n?`<span class="kc-n">${n} pendiente${n===1?"":"s"}</span>`:""}</div>`;
 }
 function renderEtapas(){
   const rows = filteredProcesses(true), board = document.getElementById("proc-etapas");
@@ -904,6 +922,7 @@ function renderEtapas(){
     const fin = c.estado==="Archivado";
     const items = fin ? [...c.items].sort((a,b)=>(b.fechaArchivo||"").localeCompare(a.fechaArchivo||"")).slice(0,5) : [...c.items].sort(porPlazo);
     return `<section class="etapa ${fin?"fin":""}" data-etapa="${esc(c.estado||"")}"><h2>${c.titulo}<span class="cnt">${c.items.length}</span></h2>
+      ${c.estado===CIERRE && items.length?`<p class="ayuda">Por definir: archivo o pliego de cargos.</p>`:""}
       ${items.map(p=>`<article class="kcard" draggable="true" data-id="${p.id}">${cardHTML(p)}</article>`).join("") || `<p class="ayuda">${fin?"Nada archivado todavía.":"Ningún proceso en esta etapa."}</p>`}
       ${fin && c.items.length>5?`<button class="btn sm" id="ver-archivados">Ver los ${c.items.length} archivados</button>`:""}</section>`;
   }).join("");
@@ -1079,7 +1098,7 @@ function renderToolbar(){
   const f = STATE.filters;
   if(lista){
     const qs = document.createElement("select"); qs.className="quick"; qs.id="quick"; qs.setAttribute("aria-label","Qué procesos mostrar");
-    qs.innerHTML = [["__active__","Activos"],["__vencidos__","Con algo vencido"],["__vencen7__","Vencen en 7 días hábiles"],["Archivado","Archivados"],["","Todos"]].map(([v,l])=>`<option value="${v}" ${(f.quick||"")===v?"selected":""}>${l}</option>`).join("");
+    qs.innerHTML = [["__active__","Activos"],["__vencidos__","Con algo vencido"],["__vencen7__","Vencen en 7 días hábiles"],[CIERRE,"Cerrados, por definir"],["Archivado","Archivados"],["","Todos"]].map(([v,l])=>`<option value="${v}" ${(f.quick||"")===v?"selected":""}>${l}</option>`).join("");
     qs.addEventListener("change",()=>{ f.quick = qs.value||null; renderProcesos(); document.getElementById("quick").focus(); });
     tb.insertBefore(qs, tb.children[1]);
   }
@@ -1119,7 +1138,7 @@ function renderTable(){
     let v = p[c.key];
     if(c.key==="fechaApertura") v = fmtDate(v);
     else if(c.key==="fechaVencimiento"){
-      const urgente = v && p.estado!=="Archivado" && plazoInfo(v).kind;
+      const urgente = v && p.estado!=="Archivado" && !porDefinir(p) && plazoInfo(v).kind;
       v = `<span class="due-cell">${fmtDate(v)}${urgente?plazoChip(v):""}</span>`;
     }
     else if(c.key==="estado") v = estadoBadge(p);
@@ -1393,6 +1412,7 @@ function renderCaso(){
   }
   const abierto = p.estado!=="Archivado";
   const plazo = !abierto ? `<p><b>Archivado</b>${p.fechaArchivo?` el ${fmtDate(p.fechaArchivo)}`:""}${p.motivoArchivo?`, por ${esc(p.motivoArchivo.toLowerCase())}`:""}.</p>`
+    : porDefinir(p) ? `<p class="plazo yellow"><b>Pendiente de decidir: archivo o pliego de cargos</b><span>${cierreTxt(p)}</span></p>`
     : p.fechaVencimiento ? `<p class="plazo ${plazoInfo(p.fechaVencimiento).kind}"><b>${plazoInfo(p.fechaVencimiento).txt}</b><span>Vence el ${fmtDate(p.fechaVencimiento)}</span></p>`
     : `<p class="plazo yellow"><b>Sin fecha de vencimiento</b><span>No habrá alertas de este plazo</span></p>`;
   document.getElementById("caso-cab").innerHTML = `
@@ -1400,12 +1420,13 @@ function renderCaso(){
       <div class="caso-acc"><button class="btn" id="btn-crear-doc">Crear documento</button><button class="btn" id="btn-edit-process">Editar datos</button><button class="btn" id="btn-share-process">Compartir</button></div></div>
     ${etapaIdx(p)<0?`<p class="aviso">Estado actual: ${esc(etapaLabel(p))}.</p>`:""}
     ${rutaGrande(p)}
-    <div class="caso-paso">${plazo}<div>${abierto?`<button class="btn" id="caso-fecha">${p.fechaVencimiento?"Cambiar fecha":"Poner fecha"}</button>`:""}<button class="btn primary" id="caso-avanzar">${abierto?"Avanzar etapa":"Reabrir proceso"}</button></div></div>`;
+    <div class="caso-paso">${plazo}<div>${porDefinir(p)?`<button class="btn" data-definir="${id}" data-destino="Archivado">Archivar</button><button class="btn" data-definir="${id}" data-destino="Pliego de cargos">Pliego de cargos</button>`:`${abierto?`<button class="btn" id="caso-fecha">${p.fechaVencimiento?"Cambiar fecha":"Poner fecha"}</button>`:""}<button class="btn primary" id="caso-avanzar">${abierto?"Avanzar etapa":"Reabrir proceso"}</button>`}</div></div>`;
   document.getElementById("btn-crear-doc").addEventListener("click",()=> openCrearDocumento(id));
   document.getElementById("btn-edit-process").addEventListener("click",()=> openProcessForm(id));
   document.getElementById("btn-share-process").addEventListener("click",()=> openShareDialog(id));
   document.getElementById("caso-fecha")?.addEventListener("click",()=> openVencimiento(id));
-  document.getElementById("caso-avanzar").addEventListener("click",()=> openAvanzar(id));
+  document.getElementById("caso-avanzar")?.addEventListener("click",()=> openAvanzar(id));
+  bindDefinir(document.getElementById("caso-cab"));
   document.getElementById("caso-datos").innerHTML = `<h2>Datos</h2><dl>
     ${fieldView(p.quejosoTipo==="Informante"?"Informante":"Quejoso", p.quejoso)}
     ${fieldView("Prioridad", p.prioridad)}
